@@ -23,7 +23,9 @@ import {
   CLIENT_TRACE,
   fakeClock,
   fakePairing,
+  RawClient,
   TestClient,
+  upgradeLines,
   type FakeClock,
 } from "./stream-helpers.ts";
 
@@ -38,7 +40,10 @@ afterEach(async () => {
   for (const endpoint of endpoints.splice(0)) await endpoint.close();
 });
 
-async function start(clock?: FakeClock) {
+async function start(
+  clock?: FakeClock,
+  limits: { maxPendingPublic?: number; handshakeTimeoutMs?: number } = {},
+) {
   const pairing = fakePairing();
   pairing.addSession("s1", ["read"]);
   // The real envelope signs with the machine key and checks the session's device key.
@@ -58,6 +63,7 @@ async function start(clock?: FakeClock) {
     handlers: {},
     scopesFor: () => [],
     ...(clock ? { clock } : {}),
+    ...limits,
   });
   endpoints.push(endpoint);
   const listener = await endpoint.listen({ exposure: "public" });
@@ -225,5 +231,46 @@ describe("public listener", () => {
     expect(client.socket.readyState).toBe(WebSocket.OPEN);
     clock.advance(1);
     expect(await client.closed).toEqual({ code: 4408, reason: "envelope_handshake_failed" });
+  });
+
+  it("caps the sockets waiting for the handshake and frees a slot on admission or timeout", async () => {
+    const clock = fakeClock(Date.now());
+    const { wsUrl, listener, endpoint } = await start(clock, {
+      maxPendingPublic: 2,
+      handshakeTimeoutMs: 1000,
+    });
+    const refusedUpgrade = async () => {
+      const raw = await RawClient.open(listener.origin.port);
+      return raw.handshake(upgradeLines(listener.origin.port, "/fleetlink/ws"));
+    };
+    const admitted = await opened(wsUrl);
+    const waiting = await opened(wsUrl);
+    const refused = await refusedUpgrade();
+    expect(refused.head).toMatch(/^HTTP\/1\.1 429/u);
+    expect(refused.body).toContain("rate_limited");
+
+    const channel = await handshake(admitted);
+    await read(admitted, channel);
+    const third = await opened(wsUrl);
+    expect((await refusedUpgrade()).head).toMatch(/^HTTP\/1\.1 429/u);
+
+    clock.advance(1000);
+    expect(await waiting.closed).toEqual({ code: 4408, reason: "envelope_handshake_failed" });
+    expect(await third.closed).toEqual({ code: 4408, reason: "envelope_handshake_failed" });
+    await opened(wsUrl);
+    await opened(wsUrl);
+
+    let closed: [number?, string?] | undefined;
+    endpoint.acceptSocket(
+      {
+        readyState: 1,
+        send() {},
+        close: (code, reason) => void (closed = [code, reason]),
+        addEventListener() {},
+      },
+      new Request("http://127.0.0.1/fleetlink/ws"),
+      { exposure: "public" },
+    );
+    expect(closed).toEqual([4429, "rate_limited"]);
   });
 });

@@ -20,6 +20,13 @@ import type {
 } from "./types.ts";
 import { acceptWebSocket, checkHandshake, refuseUpgrade } from "./websocket.ts";
 
+const DEFAULT_MAX_PENDING_PUBLIC = 32;
+const REFUSALS = {
+  invalid_request: "Not a WebSocket upgrade.",
+  origin_not_allowed: "This origin may not connect.",
+  rate_limited: "Too many sockets are waiting for the handshake.",
+} as const;
+
 export function createMachineEndpoint(options: MachineEndpointOptions): MachineEndpoint {
   const reserved = Object.values(BUILT_IN_METHODS).filter((name) =>
     Object.hasOwn(options.handlers, name),
@@ -34,6 +41,16 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
   const listeners = new Set<MachineListener>();
   const nonces = new Map<string, number>();
   const nonceWindowMs = (DEFAULTS.proofMaxAgeSeconds + DEFAULTS.proofClockSkewSeconds) * 1000;
+  // Public sockets between the upgrade and admission: anyone on the internet can open one, so their
+  // number is bounded, and `handshakeTimeoutMs` bounds how long each may wait.
+  const maxPendingPublic = options.maxPendingPublic ?? DEFAULT_MAX_PENDING_PUBLIC;
+  const pendingPublic = new Set<Connection>();
+  let upgradingPublic = 0;
+  const publicBacklogFull = () => {
+    for (const connection of pendingPublic)
+      if (connection.sessionId !== null) pendingPublic.delete(connection);
+    return upgradingPublic + pendingPublic.size >= maxPendingPublic;
+  };
 
   const deps: ConnectionDeps = {
     pairing: options.pairing,
@@ -44,6 +61,7 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
     recorder,
     clock,
     heartbeatMs: options.heartbeatMs ?? DEFAULTS.heartbeatMs,
+    handshakeTimeoutMs: options.handshakeTimeoutMs ?? DEFAULTS.handshakeTimeoutMs,
     freshNonce({ thumbprint, nonce }) {
       const now = clock.now();
       for (const [key, expiresAt] of nonces) if (expiresAt <= now) nonces.delete(key);
@@ -88,12 +106,14 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
         : { kind: "ticket", ticket: url.searchParams.get(TICKET_QUERY_PARAM) },
       connectSpan,
       (closed) => {
+        pendingPublic.delete(closed);
         connections.delete(closed);
         owned?.delete(closed);
       },
     );
     connections.add(connection);
     owned?.add(connection);
+    if (exposure === "public") pendingPublic.add(connection);
   };
 
   const connectSpanFor = (traceparent: string | null | undefined, exposure: Exposure) =>
@@ -120,24 +140,31 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
     const traceparent = request.headers[HEADERS.traceparent];
     const span = connectSpanFor(typeof traceparent === "string" ? traceparent : null, exposure);
     const traceHeader = { [HEADERS.traceId]: span.context.traceId };
-    const refuse = (status: number, code: "invalid_request" | "origin_not_allowed") => {
+    const refuse = (
+      status: number,
+      code: "invalid_request" | "origin_not_allowed" | "rate_limited",
+    ) => {
       span.end(code);
-      const error = new FleetlinkError(
-        code,
-        code === "origin_not_allowed" ? "This origin may not connect." : "Not a WebSocket upgrade.",
-      );
+      const error = new FleetlinkError(code, REFUSALS[code]);
       refuseUpgrade(socket, status, { error: error.toWire(span.context.traceId) }, traceHeader);
     };
     const handshake = checkHandshake(request);
     if (!handshake.ok) return refuse(handshake.status, "invalid_request");
     if (!originAllowed(request.headers.origin)) return refuse(403, "origin_not_allowed");
+    const counted = exposure === "public";
+    if (counted && publicBacklogFull()) return refuse(429, "rate_limited");
+    if (counted) upgradingPublic += 1;
     acceptWebSocket(socket, handshake.key, head, {
       maxPayload: DEFAULTS.maxFrameBytes,
       tooBig: { code: CLOSE_CODES.badFrame, reason: "bad_frame" },
       headers: traceHeader,
     }).then(
-      (webSocket) => serve(webSocket, url, exposure, span, owned),
+      (webSocket) => {
+        if (counted) upgradingPublic -= 1;
+        serve(webSocket, url, exposure, span, owned);
+      },
       () => {
+        if (counted) upgradingPublic -= 1;
         // WebCrypto refused SHA-1 or the socket broke mid-handshake: nothing to answer on.
         span.end("internal_error");
         socket.destroy();
@@ -151,6 +178,11 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
     if (!originAllowed(request.headers.get("origin"))) {
       span.end("origin_not_allowed");
       socket.close(CLOSE_CODES.unauthorized, "origin_not_allowed");
+      return;
+    }
+    if (exposure === "public" && publicBacklogFull()) {
+      span.end("rate_limited");
+      socket.close(CLOSE_CODES.rateLimited, "rate_limited");
       return;
     }
     serve(socket, new URL(request.url), exposure, span);
