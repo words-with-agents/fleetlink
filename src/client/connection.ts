@@ -35,7 +35,9 @@ import type {
   ConnectionStatus,
   ConnectOptions,
   RequestOptions,
+  StreamCursor,
   StreamMessage,
+  SubscribeOptions,
 } from "./types.ts";
 
 /** T3 Code's `CONNECTION_ESTABLISHMENT_TIMEOUT`: route, ticket, socket and `hello` together. */
@@ -333,7 +335,7 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
   const subscribe = (
     topic: string,
     listener: (message: StreamMessage) => void,
-    subscribeOptions: { from?: number } = {},
+    subscribeOptions: SubscribeOptions = {},
   ) => {
     let subscription = subscriptions.get(topic);
     if (!subscription) {
@@ -341,7 +343,7 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
         topic,
         listeners: new Set(),
         cursor: subscribeOptions.from ?? null,
-        epoch: undefined,
+        epoch: subscribeOptions.epoch,
         liveOn: null,
         subscribing: Promise.resolve(),
       };
@@ -743,6 +745,12 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
     },
     subscribe,
     request,
+    cursor(topic): StreamCursor | null {
+      const subscription = subscriptions.get(topic);
+      if (!subscription || subscription.cursor === null || subscription.epoch === undefined)
+        return null;
+      return { seq: subscription.cursor, epoch: subscription.epoch };
+    },
     onState(listener) {
       stateListeners.add(listener);
       return () => stateListeners.delete(listener);

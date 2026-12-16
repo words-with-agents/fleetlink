@@ -145,7 +145,7 @@ The machine pings every `heartbeatMs` (15 s); silence for twice that means the s
 | `unsubscribe` | `{ topic }`                | `{ topic }`             | no more frames for the topic                                                        |
 | `trace.get`   | `{ traceId }`              | `{ spans: Span[] }`     |                                                                                     |
 
-`mode` is `gap` when `from` is older than the log holds or `epoch` differs from the current `hello.epoch`. Each topic keeps 1000 events.
+`mode` is `gap` when `from` is older than the log holds, or `from` is above 0 and `epoch` is missing or differs from the current `hello.epoch`. Each topic keeps 1000 events.
 
 ### Close codes
 

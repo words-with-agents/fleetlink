@@ -11,6 +11,7 @@ export {
   type ConnectionStatus,
   type ConnectOptions,
   type RequestOptions,
+  type StreamCursor,
   type StreamMessage,
   type SubscribeOptions,
   type WakeupSource,

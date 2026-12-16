@@ -172,3 +172,47 @@ describe("endpoints the machine announces", () => {
     expect(connection.endpoints).toEqual([a.endpoint, b.endpoint]);
   });
 });
+
+describe("cursors across a machine restart", () => {
+  it("turns a cursor from another epoch into a gap and a fresh snapshot", async () => {
+    const pairing = await authority();
+    const first = await machine(pairing);
+    const one = await first.publish();
+    const device = await pair(pairing, [one.endpoint]);
+    for (const n of [1, 2, 3]) first.log.append("chat", { n });
+    const before = open(device);
+    const seen: StreamMessage[] = [];
+    before.subscribe("chat", (message) => seen.push(message));
+    await until(() => seen.some((m) => m.kind === "snapshot"), "first snapshot");
+    expect(before.cursor("chat")).toEqual({ seq: 3, epoch: first.log.epoch });
+    const saved = before.cursor("chat")!;
+    before.close();
+    await first.endpoint.close();
+
+    const second = await machine(pairing);
+    const two = await second.publish();
+    for (const n of [1, 2, 3, 4, 5]) second.log.append("chat", { n });
+    const after = open(device, { endpoints: [two.endpoint] });
+    const messages: StreamMessage[] = [];
+    after.subscribe("chat", (message) => messages.push(message), {
+      from: saved.seq,
+      epoch: saved.epoch,
+    });
+    await until(() => messages.some((m) => m.kind === "snapshot"), "second snapshot");
+    expect(messages.map((m) => m.kind)).toEqual(["gap", "snapshot"]);
+    expect(messages[1]).toMatchObject({ kind: "snapshot", seq: 5 });
+    expect(after.cursor("chat")).toEqual({ seq: 5, epoch: second.log.epoch });
+  });
+
+  it("treats a non-zero cursor without an epoch as a gap", async () => {
+    const pairing = await authority();
+    const box = await machine(pairing);
+    const { endpoint } = await box.publish();
+    for (const n of [1, 2, 3, 4]) box.log.append("chat", { n });
+    const connection = open(await pair(pairing, [endpoint]));
+    const messages: StreamMessage[] = [];
+    connection.subscribe("chat", (message) => messages.push(message), { from: 2 });
+    await until(() => messages.some((m) => m.kind === "snapshot"), "snapshot");
+    expect(messages.map((m) => m.kind)).toEqual(["gap", "snapshot"]);
+  });
+});

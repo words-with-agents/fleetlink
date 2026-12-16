@@ -521,7 +521,10 @@ describe("connect", () => {
     machine.log.append("t", 1);
     machine.log.append("t", 2);
     const messages: StreamMessage[] = [];
-    opened.connection.subscribe("t", (message) => messages.push(message), { from: 1 });
+    opened.connection.subscribe("t", (message) => messages.push(message), {
+      from: 1,
+      epoch: machine.log.epoch,
+    });
     await until(() => messages.length === 1, "the replay");
     expect(messages).toEqual([expect.objectContaining({ kind: "event", seq: 2 })]);
   });

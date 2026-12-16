@@ -226,7 +226,8 @@ export function openConnection(
       const frames: StreamFrame[] = [];
       let mode: SubscribeResult["mode"] = "snapshot";
       if (from !== undefined) {
-        const sameEpoch = params.epoch === undefined || params.epoch === log.epoch;
+        // A cursor from another log, or one that cannot say which, may skip or repeat events.
+        const sameEpoch = from === 0 || params.epoch === log.epoch;
         const read = sameEpoch ? log.read(topic, from) : null;
         if (read?.kind === "events") {
           mode = "replay";

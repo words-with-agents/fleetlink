@@ -187,7 +187,7 @@ export interface SubscribeParams {
   readonly topic: string;
   /** Resume after this seq. Omit for a snapshot. */
   readonly from?: number;
-  /** The `hello.epoch` the cursor came from. A different epoch means `gap`. */
+  /** The `hello.epoch` the cursor came from. With a non-zero `from`, a missing or different epoch means `gap`. */
   readonly epoch?: string;
 }
 
