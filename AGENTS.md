@@ -9,7 +9,7 @@ fleetlink lets a device reach a machine from anywhere: it pairs them with a one-
 | `fleetlink`          | `src/index.ts`                                       | shared types, constants, `parseFrame`, `FleetlinkError`      |
 | `fleetlink/identity` | `src/identity/`                                      | key pairs, thumbprints, DPoP proofs, replay guard            |
 | `fleetlink/pairing`  | `src/pairing/`                                       | pairing links, grants, sessions, tickets, `redeemPairing`    |
-| `fleetlink/routes`   | `src/routes/`                                        | loopback and Tailscale routes, `resolveRoute`                |
+| `fleetlink/routes`   | `src/routes/`                                        | loopback, Tailscale, tunnel probe routes, `resolveRoute`     |
 | `fleetlink/stream`   | `src/stream/`, re-exports `src/client/`              | event log, machine endpoint, `connect`                       |
 | `fleetlink/envelope` | `src/envelope/`                                      | the encrypted channel and `sealTo`                           |
 | `fleetlink/tunnels`  | `src/tunnels/machine.ts`, `src/tunnels/allocator.ts` | cloudflared, tunnel supervisor and routes, managed allocator |

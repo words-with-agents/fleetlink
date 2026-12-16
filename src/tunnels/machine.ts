@@ -20,11 +20,11 @@ import type {
 } from "../shared/route.ts";
 import { ROUTE_IDS } from "../shared/route.ts";
 import type { ActiveSpan, SpanRecorder, TraceContext } from "../shared/trace.ts";
-import { PATHS } from "../shared/wire.ts";
 import { newTrace, startSpan } from "../trace/index.ts";
 import type { BackoffOptions } from "../client/index.ts";
 import { assertLoopbackOrigin } from "../routes/loopback.ts";
 import { loopbackUrlHost, probeEndpoint } from "../routes/probe.ts";
+import { tunnelEndpoint, tunnelRoute, type TunnelRouteId } from "../routes/tunnel.ts";
 
 /** The cloudflared release this library pins, with a SHA-256 per platform. */
 export const CLOUDFLARED_VERSION = "2026.5.2";
@@ -504,16 +504,6 @@ export function superviseTunnel(options: SuperviseTunnelOptions): TunnelSupervis
   };
 }
 
-function tunnelEndpoint(route: string, httpsUrl: string): RouteEndpoint {
-  const host = new URL(httpsUrl).host;
-  return {
-    route,
-    httpUrl: httpsUrl,
-    wsUrl: `wss://${host}${PATHS.socket}`,
-    needsEnvelope: true,
-  };
-}
-
 const DEFAULT_READY_TIMEOUT_MS = 60_000;
 const READY_ATTEMPT_MS = 5000;
 const READY_RETRY_MS = 1000;
@@ -558,7 +548,7 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 async function publishTunnel(
-  id: string,
+  id: TunnelRouteId,
   binary: string | (() => Promise<string>),
   mode: TunnelMode,
   options: Pick<QuickTunnelRouteOptions, "backoff" | "onLine" | "probe" | "readyTimeoutMs">,
@@ -604,8 +594,7 @@ export interface QuickTunnelRouteOptions {
 /** Id `quick-tunnel`, envelope required. `publish` supervises a quick tunnel to the origin. */
 export function quickTunnelRoute(options: QuickTunnelRouteOptions): Route {
   return {
-    id: ROUTE_IDS.quickTunnel,
-    needsEnvelope: true,
+    ...tunnelRoute(ROUTE_IDS.quickTunnel),
     async publish(origin, publishOptions) {
       assertLoopbackOrigin(origin);
       return publishTunnel(
@@ -616,7 +605,6 @@ export function quickTunnelRoute(options: QuickTunnelRouteOptions): Route {
         publishOptions,
       );
     },
-    probe: probeEndpoint,
   };
 }
 
@@ -641,8 +629,7 @@ export interface ManagedTunnelRouteOptions {
  */
 export function managedTunnelRoute(options: ManagedTunnelRouteOptions): Route {
   return {
-    id: ROUTE_IDS.managedTunnel,
-    needsEnvelope: true,
+    ...tunnelRoute(ROUTE_IDS.managedTunnel),
     async publish(origin, publishOptions) {
       assertLoopbackOrigin(origin);
       const expected = options.origin;
@@ -660,6 +647,5 @@ export function managedTunnelRoute(options: ManagedTunnelRouteOptions): Route {
         publishOptions,
       );
     },
-    probe: probeEndpoint,
   };
 }

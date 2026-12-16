@@ -8,6 +8,8 @@ import {
   loopbackRoute,
   resolveRoute,
   tailscaleRoute,
+  tunnelEndpoint,
+  tunnelRoute,
   type Route,
   type RouteEndpoint,
 } from "../src/routes/index.ts";
@@ -283,6 +285,43 @@ describe("resolveRoute", () => {
       fetch: fakeFetch({ a: "ok" }),
     });
     expect(result.endpoint.route).toBe("a");
+  });
+});
+
+describe("tunnelRoute", () => {
+  const publicDescriptor = (thumb: string): typeof fetch =>
+    (async () =>
+      new Response(
+        JSON.stringify({ ...descriptor, machineThumbprint: thumb, exposure: "public" }),
+      )) as typeof fetch;
+
+  it("is the probe-only, sealed device half of both tunnel routes", async () => {
+    for (const id of ["quick-tunnel", "managed-tunnel"] as const) {
+      const route = tunnelRoute(id);
+      expect(route).toMatchObject({ id, needsEnvelope: true });
+      expect(route.publish).toBeUndefined();
+    }
+    expect(tunnelEndpoint("quick-tunnel", "https://calm-river.trycloudflare.com")).toEqual({
+      route: "quick-tunnel",
+      httpUrl: "https://calm-river.trycloudflare.com",
+      wsUrl: "wss://calm-river.trycloudflare.com/fleetlink/ws",
+      needsEnvelope: true,
+    });
+  });
+
+  it("resolves a tunnel endpoint that serves a public descriptor, and refuses a private one", async () => {
+    const sealed = tunnelEndpoint("managed-tunnel", "https://box.example.com");
+    const resolved = await resolveRoute([sealed], {
+      routes: [tunnelRoute("managed-tunnel")],
+      fetch: publicDescriptor(THUMBPRINT),
+      machineThumbprint: THUMBPRINT,
+    });
+    expect(resolved.endpoint).toEqual(sealed);
+    expect(await tunnelRoute("managed-tunnel").probe(sealed, { fetch: fakeFetch({}) })).toEqual({
+      ok: false,
+      code: "envelope_required",
+      message: "the route needs the envelope but the listener is private",
+    });
   });
 });
 

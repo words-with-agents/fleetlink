@@ -2,6 +2,7 @@
 // other programs build on, so it names none of them and pulls in no package at run time.
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
@@ -64,8 +65,9 @@ it("loads every export by self-reference", () => {
 });
 
 it("loads no node: module from a browser entry until a Node-only function runs", () => {
-  // Every entry but tunnels runs in browsers. Node-only code there (listen, the file store,
-  // tailscale) reaches `node:*` through `import()` inside a function, which this walk skips.
+  // Every entry but tunnels runs in browsers. Node-only code there reaches `node:*` inside a
+  // function: listen and the file store through `import()`, tailscale through
+  // `process.getBuiltinModule`. This walk skips both.
   const exports = pkg.exports as Record<string, { default: string } | string>;
   const pulled: string[] = [];
   const seen = new Set<string>();
@@ -83,6 +85,44 @@ it("loads no node: module from a browser entry until a Node-only function runs",
   expect(seen.size).toBeGreaterThan(8);
   expect(pulled).toEqual([]);
 });
+
+interface Rolldown {
+  rolldown(options: Record<string, unknown>): Promise<{
+    generate(options: { format: "esm" }): Promise<{ output: ReadonlyArray<{ code?: string }> }>;
+  }>;
+}
+
+it("bundles a page's imports for the browser with no node: module in the output", async () => {
+  // What a page imports to pair, probe every route kind, connect and trace. Rolldown comes with
+  // tsdown, so the check runs the bundler this package builds with.
+  const page = `
+    import { connect } from "fleetlink/stream";
+    import { readPairingLink, redeemPairing } from "fleetlink/pairing";
+    import { loopbackRoute, probeEndpoint, resolveRoute, tailscaleRoute, tunnelRoute } from "fleetlink/routes";
+    import { createSpanRecorder, newTrace } from "fleetlink/trace";
+    globalThis.page = [connect, readPairingLink, redeemPairing, loopbackRoute, probeEndpoint,
+      resolveRoute, tailscaleRoute, tunnelRoute, createSpanRecorder, newTrace];
+  `;
+  const dir = mkdtempSync(join(root, ".dist-test-"));
+  try {
+    writeFileSync(join(dir, "page.mjs"), page);
+    const fromTsdown = createRequire(createRequire(join(root, "package.json")).resolve("tsdown"));
+    const { rolldown } = (await import(fromTsdown.resolve("rolldown"))) as Rolldown;
+    const bundle = await rolldown({
+      input: join(dir, "page.mjs"),
+      platform: "browser",
+      cwd: root,
+      logLevel: "silent",
+    });
+    const { output } = await bundle.generate({ format: "esm" });
+    const code = output.map((chunk) => chunk.code ?? "").join("\n");
+    expect(code).toContain("tunnel");
+    const imports = /\b(?:from|import|require)\s*\(?\s*["'](node:[^"']+)["']/g;
+    expect([...code.matchAll(imports)].map((match) => match[1])).toEqual([]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 60_000);
 
 it("resolves the types of every export", () => {
   // The probe sits inside the package so `fleetlink/<sub>` resolves through its own exports.
