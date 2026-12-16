@@ -1,0 +1,204 @@
+// Portions derived from T3 Code (https://github.com/pingdotgg/t3code).
+// Copyright (c) 2026 T3 Tools Inc. MIT License; see NOTICE.
+import type { IncomingMessage } from "node:http";
+import type { Duplex } from "node:stream";
+import { systemClock } from "../shared/clock.ts";
+import { FleetlinkError } from "../shared/errors.ts";
+import { BUILT_IN_METHODS, CLOSE_CODES } from "../shared/frames.ts";
+import { isLoopbackHost } from "../shared/route.ts";
+import type { WebSocketLike } from "../shared/socket.ts";
+import { DEFAULTS, HEADERS, PATHS, TICKET_QUERY_PARAM, type Exposure } from "../shared/wire.ts";
+import { openConnection, type Connection, type ConnectionDeps } from "./connection.ts";
+import { createHttpHandler } from "./http.ts";
+import { parseTraceparent, startSpan } from "./spans.ts";
+import type {
+  ListenOptions,
+  MachineEndpoint,
+  MachineEndpointOptions,
+  MachineListener,
+  ServeOptions,
+} from "./types.ts";
+import { acceptWebSocket, checkHandshake, refuseUpgrade } from "./websocket.ts";
+
+export function createMachineEndpoint(options: MachineEndpointOptions): MachineEndpoint {
+  const reserved = Object.values(BUILT_IN_METHODS).filter((name) =>
+    Object.hasOwn(options.handlers, name),
+  );
+  if (reserved.length > 0)
+    throw new FleetlinkError("invalid_request", `Reserved method names: ${reserved.join(", ")}.`);
+
+  const clock = options.clock ?? systemClock;
+  const recorder = options.trace;
+  const allowedOrigins: ReadonlySet<string> = new Set(options.allowedOrigins ?? []);
+  const connections = new Set<Connection>();
+  const listeners = new Set<MachineListener>();
+  const nonces = new Map<string, number>();
+  const nonceWindowMs = (DEFAULTS.proofMaxAgeSeconds + DEFAULTS.proofClockSkewSeconds) * 1000;
+
+  const deps: ConnectionDeps = {
+    pairing: options.pairing,
+    log: options.log,
+    snapshot: options.snapshot,
+    handlers: options.handlers,
+    scopesFor: options.scopesFor,
+    recorder,
+    clock,
+    heartbeatMs: options.heartbeatMs ?? DEFAULTS.heartbeatMs,
+    freshNonce({ thumbprint, nonce }) {
+      const now = clock.now();
+      for (const [key, expiresAt] of nonces) if (expiresAt <= now) nonces.delete(key);
+      const key = `${thumbprint}.${nonce}`;
+      if (nonces.has(key)) return false;
+      nonces.set(key, now + nonceWindowMs);
+      return true;
+    },
+  };
+
+  const http = createHttpHandler({
+    pairing: options.pairing,
+    recorder,
+    clock,
+    allowedOrigins,
+    publishedOrigins: options.publishedOrigins,
+    redeemLimit: options.redeemLimit ?? DEFAULTS.redeemLimit,
+  });
+
+  const stopRevocations = options.pairing.onRevoke((event) => {
+    if (event.kind !== "session") return;
+    for (const connection of connections)
+      if (connection.sessionId === event.id)
+        connection.close(CLOSE_CODES.revoked, "session_revoked");
+  });
+
+  const originAllowed = (origin: string | null | undefined) =>
+    !origin || allowedOrigins.has(origin);
+
+  const serve = (
+    socket: WebSocketLike,
+    url: URL,
+    exposure: Exposure,
+    connectSpan: ReturnType<typeof startSpan>,
+    owned?: Set<Connection>,
+  ) => {
+    const connection = openConnection(
+      deps,
+      socket,
+      exposure === "public"
+        ? { kind: "envelope" }
+        : { kind: "ticket", ticket: url.searchParams.get(TICKET_QUERY_PARAM) },
+      connectSpan,
+      (closed) => {
+        connections.delete(closed);
+        owned?.delete(closed);
+      },
+    );
+    connections.add(connection);
+    owned?.add(connection);
+  };
+
+  const connectSpanFor = (traceparent: string | null | undefined, exposure: Exposure) =>
+    startSpan(recorder, clock, {
+      parent: parseTraceparent(traceparent),
+      hop: "machine",
+      name: "machine.connect",
+      attributes: { exposure },
+    });
+
+  const upgrade = (
+    request: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    exposure: Exposure,
+    owned?: Set<Connection>,
+  ) => {
+    const url = new URL(request.url ?? "/", "http://localhost");
+    if (url.pathname !== PATHS.socket) {
+      socket.destroy();
+      return;
+    }
+    const traceparent = request.headers[HEADERS.traceparent];
+    const span = connectSpanFor(typeof traceparent === "string" ? traceparent : null, exposure);
+    const traceHeader = { [HEADERS.traceId]: span.context.traceId };
+    const refuse = (status: number, code: "invalid_request" | "origin_not_allowed") => {
+      span.end(code);
+      const error = new FleetlinkError(
+        code,
+        code === "origin_not_allowed" ? "This origin may not connect." : "Not a WebSocket upgrade.",
+      );
+      refuseUpgrade(socket, status, { error: error.toWire(span.context.traceId) }, traceHeader);
+    };
+    const handshake = checkHandshake(request);
+    if (!handshake.ok) return refuse(handshake.status, "invalid_request");
+    if (!originAllowed(request.headers.origin)) return refuse(403, "origin_not_allowed");
+    acceptWebSocket(socket, handshake.key, head, {
+      maxPayload: DEFAULTS.maxFrameBytes,
+      tooBig: { code: CLOSE_CODES.badFrame, reason: "bad_frame" },
+      headers: traceHeader,
+    }).then(
+      (webSocket) => serve(webSocket, url, exposure, span, owned),
+      () => {
+        // WebCrypto refused SHA-1 or the socket broke mid-handshake: nothing to answer on.
+        span.end("internal_error");
+        socket.destroy();
+      },
+    );
+  };
+
+  const acceptSocket = (socket: WebSocketLike, request: Request, serveOptions?: ServeOptions) => {
+    const exposure = serveOptions?.exposure ?? "private";
+    const span = connectSpanFor(request.headers.get(HEADERS.traceparent), exposure);
+    if (!originAllowed(request.headers.get("origin"))) {
+      span.end("origin_not_allowed");
+      socket.close(CLOSE_CODES.unauthorized, "origin_not_allowed");
+      return;
+    }
+    serve(socket, new URL(request.url), exposure, span);
+  };
+
+  const listen = async (listenOptions: ListenOptions = {}): Promise<MachineListener> => {
+    const host = listenOptions.host ?? "127.0.0.1";
+    if (!isLoopbackHost(host))
+      throw new FleetlinkError("origin_not_loopback", "The endpoint listens on loopback only.");
+    const exposure = listenOptions.exposure ?? "private";
+    const { startNodeServer } = await import("./node.ts");
+    const owned = new Set<Connection>();
+    const server = await startNodeServer({
+      host,
+      port: listenOptions.port ?? 0,
+      fetch: (request, clientAddress, failure) =>
+        http(request, {
+          exposure,
+          ...(clientAddress ? { clientAddress } : {}),
+          ...(failure ? { failure } : {}),
+        }),
+      upgrade: (request, socket, head) => upgrade(request, socket, head, exposure, owned),
+    });
+    const listener: MachineListener = {
+      origin: { host, port: server.port },
+      exposure,
+      url: server.url,
+      close: async () => {
+        if (!listeners.delete(listener)) return;
+        for (const connection of owned)
+          connection.close(CLOSE_CODES.goingAway, "connection_closed");
+        await server.close();
+      },
+    };
+    listeners.add(listener);
+    return listener;
+  };
+
+  return {
+    fetch: (request, serveOptions) => http(request, serveOptions),
+    handleUpgrade: (request, socket, head, serveOptions) =>
+      upgrade(request, socket, head, serveOptions?.exposure ?? "private"),
+    acceptSocket,
+    listen,
+    async close() {
+      stopRevocations();
+      for (const connection of connections)
+        connection.close(CLOSE_CODES.goingAway, "connection_closed");
+      await Promise.all([...listeners].map((listener) => listener.close()));
+    },
+  };
+}
