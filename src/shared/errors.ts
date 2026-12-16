@@ -58,6 +58,14 @@ export const ERROR_CODES = [
   /** A listener or tunnel origin that is not a loopback address. */
   "origin_not_loopback",
   "route_publish_failed",
+  /** The `tailscale` CLI is not installed or not on `PATH`. */
+  "tailscale_not_installed",
+  /** The node needs to log in to a tailnet. */
+  "tailscale_logged_out",
+  /** The node is installed but stopped, or `tailscaled` is not running. */
+  "tailscale_stopped",
+  /** `tailscale serve` refused the mapping (permission, HTTPS not enabled, port in use). */
+  "tailscale_serve_refused",
 
   // Envelope
   /** A public listener got a plaintext frame or an unsealed redeem body. */
