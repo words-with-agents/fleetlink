@@ -10,11 +10,11 @@ import type { Duplex } from "node:stream";
 export type Direction = "toMachine" | "toClient";
 
 export type ProxyFault =
-  /** Flips `bit` (default 1) of payload byte `byte` (default the middle one). */
+  /** Flips `bit` (default 1) of payload byte `byte` (default the middle one), or the byte it picks. */
   | {
       readonly kind: "flip";
       readonly direction: Direction;
-      readonly byte?: number;
+      readonly byte?: number | ((payload: Buffer) => number);
       readonly bit?: number;
     }
   /** Swallows the message. */
@@ -67,6 +67,24 @@ export interface RecordingProxy {
   /** Arms a fault for the next data message in its direction, on any socket. It fires once. */
   fault(fault: ProxyFault): void;
   close(): Promise<void>;
+}
+
+/** A secret and the forms it could hide in: hex, URL encoding, base64 at any alignment. */
+export function secretForms(secret: string): string[] {
+  const bytes = Buffer.from(secret);
+  const found = [
+    secret,
+    encodeURIComponent(secret),
+    bytes.toString("hex"),
+    bytes.toString("hex").toUpperCase(),
+  ];
+  for (let shift = 0; shift < 3; shift += 1) {
+    const base64 = Buffer.concat([Buffer.alloc(shift), bytes]).toString("base64");
+    // Skip the characters that mix in the prefix and the ones the padding can change.
+    const core = base64.slice(Math.ceil((shift * 8) / 6), -4);
+    found.push(core, core.replaceAll("+", "-").replaceAll("/", "_"));
+  }
+  return found;
 }
 
 // Hop-by-hop headers end at the proxy; the machine leg sets its own.
@@ -177,7 +195,10 @@ export async function startRecordingProxy(options: RecordingProxyOptions): Promi
       switch (fault.kind) {
         case "flip": {
           const raw = Buffer.from(frame.raw);
-          const byte = fault.byte ?? Math.floor(frame.payload.length / 2);
+          const byte =
+            typeof fault.byte === "function"
+              ? fault.byte(frame.payload)
+              : (fault.byte ?? Math.floor(frame.payload.length / 2));
           raw[frame.payloadAt + byte] = raw[frame.payloadAt + byte]! ^ (1 << (fault.bit ?? 1));
           to.write(raw);
           break;
