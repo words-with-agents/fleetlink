@@ -1,11 +1,13 @@
 // RFC 6455 edge cases against the endpoint's own server, over raw TCP.
 import { createHash } from "node:crypto";
+import { Duplex } from "node:stream";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import {
   createEventLog,
   createMachineEndpoint,
   type MachineEndpoint,
 } from "../src/stream/index.ts";
+import { acceptWebSocket } from "../src/stream/websocket.ts";
 import {
   CLIENT_TRACE,
   CLIENT_TRACE_ID,
@@ -172,6 +174,33 @@ describe("websocket server", () => {
     const utf8 = await admitted();
     utf8.writeFrame(1, Buffer.from([0xff, 0xfe]));
     expect((await utf8.readClose()).code).toBe(1007);
+  });
+
+  it("closes a message split into more than 1024 fragments as too big", async () => {
+    const client = await admitted();
+    client.writeFrame(1, Buffer.from("{"), { fin: false });
+    for (let i = 0; i < 1024; i++) client.writeFrame(0, Buffer.alloc(0), { fin: false });
+    expect(await client.readClose()).toEqual({ code: 4400, reason: "bad_frame" });
+  });
+
+  it("refuses a close frame with a code a peer may not send", async () => {
+    for (const code of [999, 1005, 1006, 1015, 2000, 5000]) {
+      const client = await admitted();
+      const payload = Buffer.alloc(2);
+      payload.writeUInt16BE(code);
+      client.writeFrame(8, payload);
+      expect(await client.readClose()).toEqual({ code: 1002, reason: "bad_frame" });
+    }
+  });
+
+  it("drops a peer that leaves more than four messages unread", async () => {
+    const peer = new Duplex({ read() {}, write() {} });
+    const socket = await acceptWebSocket(peer, "dGhlIHNhbXBsZSBub25jZQ==", new Uint8Array(0), {
+      maxPayload: 1024,
+      tooBig: { code: 1009, reason: "too_big" },
+    });
+    for (let i = 0; i < 8 && !peer.destroyed; i++) socket.send("x".repeat(1000));
+    expect(peer.destroyed).toBe(true);
   });
 
   it("echoes the client's close frame and ends the connection", async () => {
