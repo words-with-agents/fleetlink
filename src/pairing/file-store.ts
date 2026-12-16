@@ -2,6 +2,7 @@
 // `node:*` loads inside the functions, so a browser that imports `fleetlink/pairing` never loads it.
 import type { KeyPair, PrivateJwk } from "../shared/keys.ts";
 import type { PairingStore } from "../shared/stores.ts";
+import { FleetlinkError } from "../shared/errors.ts";
 import { createKeyPair, exportKeyPair, importKeyPair } from "../identity/index.ts";
 import { memoryPairingRecords, type PairingRecords } from "./store.ts";
 
@@ -73,12 +74,42 @@ export async function filePairingStore(path: string): Promise<PairingStore> {
   };
 }
 
+/** Reads the key file through a handle opened without following a symlink, or null when absent. */
+async function readKeyFile(path: string): Promise<PrivateJwk | null> {
+  const { constants, promises } = await import("node:fs");
+  const unsafe = () =>
+    new FleetlinkError(
+      "internal_error",
+      "The machine key file must be a regular file, not a symlink, readable only by its owner (chmod 600).",
+    );
+  let handle;
+  try {
+    handle = await promises.open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return null;
+    if (code === "ELOOP" || code === "EMLINK") throw unsafe();
+    throw error;
+  }
+  try {
+    const info = await handle.stat();
+    // Windows keeps file access in ACLs, not in these mode bits.
+    const shared = process.platform !== "win32" && (info.mode & 0o077) !== 0;
+    if (!info.isFile() || shared) throw unsafe();
+    return JSON.parse(await handle.readFile("utf8")) as PrivateJwk;
+  } finally {
+    await handle.close();
+  }
+}
+
 /**
  * The machine's key pair from a private JWK file at `path`, created on first use at mode 0600. The
- * thumbprint in pairing links stays the same across restarts only while this file does.
+ * thumbprint in pairing links stays the same across restarts only while this file does. Rejects
+ * with `internal_error` when the file is a symlink, not a regular file, or readable or writable by
+ * group or others, since another account could then read or swap the machine's identity.
  */
 export async function loadMachineKey(path: string): Promise<KeyPair> {
-  const saved = await readJson<PrivateJwk>(path);
+  const saved = await readKeyFile(path);
   if (saved) return importKeyPair(saved);
   const created = await createKeyPair({ extractable: true });
   await writeJson(path, await exportKeyPair(created));

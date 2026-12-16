@@ -1,6 +1,6 @@
 // The file-backed pairing store and machine key: single-use consumes under concurrency, files only
 // the owner can read holding hashes only, and a device that stays paired across a machine restart.
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
@@ -135,6 +135,20 @@ describe("loadMachineKey", () => {
     const loaded = await loadMachineKey(path);
     expect(loaded.thumbprint).toBe(created.thumbprint);
     expect(JSON.parse(await readFile(path, "utf8"))).toMatchObject({ kty: "EC", crv: "P-256" });
+  });
+
+  it("refuses a key file other accounts can read, or a symlink to one", async () => {
+    const dir = await folder();
+    const path = join(dir, "machine-key.json");
+    await loadMachineKey(path);
+    const link = join(dir, "link.json");
+    await symlink(path, link);
+    const unsafe = { code: "internal_error", message: expect.stringContaining("chmod 600") };
+    await expect(loadMachineKey(link)).rejects.toMatchObject(unsafe);
+    await chmod(path, 0o640);
+    await expect(loadMachineKey(path)).rejects.toMatchObject(unsafe);
+    await chmod(path, 0o600);
+    await expect(loadMachineKey(path)).resolves.toBeDefined();
   });
 });
 
