@@ -82,6 +82,8 @@ export const ERROR_CODES = [
   "cloudflared_checksum_mismatch",
   /** cloudflared exited and the supervisor has stopped restarting it. */
   "tunnel_exited",
+  /** cloudflared did not report a connection within the time `ready` or `publish` allowed. */
+  "tunnel_ready_timeout",
   "tunnel_limit_exceeded",
   "tunnel_provision_failed",
   "tunnel_deprovision_failed",
@@ -148,6 +150,7 @@ export function errorStatus(code: ErrorCode): number {
       return 400;
     case "timeout":
     case "deadline_exceeded":
+    case "tunnel_ready_timeout":
       return 504;
     case "cloudflare_api_error":
     case "tunnel_provision_failed":
