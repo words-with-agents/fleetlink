@@ -83,12 +83,16 @@ function createRateLimiter(clock: Clock, limit: { max: number; windowMs: number 
 }
 
 /**
- * The address the redeem limit counts against. On a public listener a loopback peer is cloudflared,
- * so the client is the one Cloudflare names in `CF-Connecting-IP`.
+ * The client a per-client limit counts against. On a public listener a loopback peer is cloudflared,
+ * so the client is the one Cloudflare names in `CF-Connecting-IP`; elsewhere that header is ignored.
  */
-function clientKey(request: Request, exposure: Exposure, address = "unknown"): string {
+export function clientKey(
+  cfConnectingIp: string | null | undefined,
+  exposure: Exposure,
+  address = "unknown",
+): string {
   if (exposure !== "public" || !isLoopbackHost(address.replace(/^::ffff:/iu, ""))) return address;
-  return request.headers.get("cf-connecting-ip")?.trim() || "unknown";
+  return cfConnectingIp?.trim() || "unknown";
 }
 
 async function readJson(request: Request): Promise<unknown> {
@@ -243,7 +247,11 @@ export function createHttpHandler(deps: HttpDeps) {
           } satisfies MachineDescriptor;
           break;
         case "redeem":
-          if (!allowRedeem(clientKey(request, exposure, options.clientAddress)))
+          if (
+            !allowRedeem(
+              clientKey(request.headers.get("cf-connecting-ip"), exposure, options.clientAddress),
+            )
+          )
             throw new FleetlinkError("rate_limited", "Too many redeem calls; wait a minute.");
           body = await redeem(request, exposure, span.context);
           break;

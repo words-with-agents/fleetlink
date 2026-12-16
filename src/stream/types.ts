@@ -76,6 +76,11 @@ export interface MachineEndpointOptions {
    * Default 32.
    */
   readonly maxPendingPublic?: number;
+  /**
+   * Of those, how many one client may hold: the peer address, or `CF-Connecting-IP` when cloudflared
+   * is the loopback peer of a public listener. Default `maxPendingPublic / 8`, at least 1.
+   */
+  readonly maxPendingPublicPerClient?: number;
   /** How long a public socket may wait for the envelope handshake. Default `DEFAULTS.handshakeTimeoutMs`. */
   readonly handshakeTimeoutMs?: number;
   readonly clock?: Clock;
@@ -123,6 +128,8 @@ export interface MachineEndpoint {
    * The endpoints the machine is published at now, in order of preference. Paired devices learn them
    * in `hello` and, while connected, in an `endpoints` frame, so a route that gets a new name after
    * pairing still reaches them. Call it from each route's `onEndpoint` and after every `publish`.
+   * A private listener answers only a `Host` that is a loopback name or one of these endpoints'
+   * hosts, so call it before anything reaches the listener through a new endpoint, a probe included.
    */
   setEndpoints(endpoints: readonly RouteEndpoint[]): void;
   /** Closes listeners and sockets (`1001`) and stops heartbeats. */

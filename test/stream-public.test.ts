@@ -18,6 +18,7 @@ import {
   createEventLog,
   createMachineEndpoint,
   type MachineEndpoint,
+  type MachineEndpointOptions,
 } from "../src/stream/index.ts";
 import {
   CLIENT_TRACE,
@@ -42,7 +43,10 @@ afterEach(async () => {
 
 async function start(
   clock?: FakeClock,
-  limits: { maxPendingPublic?: number; handshakeTimeoutMs?: number } = {},
+  limits: Pick<
+    MachineEndpointOptions,
+    "maxPendingPublic" | "maxPendingPublicPerClient" | "handshakeTimeoutMs"
+  > = {},
 ) {
   const pairing = fakePairing();
   pairing.addSession("s1", ["read"]);
@@ -251,6 +255,7 @@ describe("public listener", () => {
     const clock = fakeClock(Date.now());
     const { wsUrl, listener, endpoint } = await start(clock, {
       maxPendingPublic: 2,
+      maxPendingPublicPerClient: 2,
       handshakeTimeoutMs: 1000,
     });
     const refusedUpgrade = async () => {
