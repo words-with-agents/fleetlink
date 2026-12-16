@@ -12,7 +12,8 @@ import type { ReplayGuard } from "../identity/index.ts";
 export { buildPairingLink, type BuildPairingLinkInput, readPairingLink } from "./link.ts";
 export { createPairingAuthority } from "./authority.ts";
 export { redeemPairing } from "./redeem.ts";
-export { memoryPairingStore } from "./store.ts";
+export { memoryPairingStore, type PairingRecords } from "./store.ts";
+export { filePairingStore, loadMachineKey } from "./file-store.ts";
 export type {
   Credential,
   PairingLinkPayload,

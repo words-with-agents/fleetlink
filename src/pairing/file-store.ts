@@ -1,0 +1,78 @@
+// Node only: grants, sessions and the machine key in files, so paired devices survive a restart.
+// `node:*` loads inside the functions, so a browser that imports `fleetlink/pairing` never loads it.
+import type { KeyPair, PrivateJwk } from "../shared/keys.ts";
+import type { PairingStore } from "../shared/stores.ts";
+import { createKeyPair, exportKeyPair, importKeyPair } from "../identity/index.ts";
+import { memoryPairingStore, type PairingRecords } from "./store.ts";
+
+/** Reads a JSON file, or null when there is none yet. */
+async function readJson<T>(path: string): Promise<T | null> {
+  const { readFile } = await import("node:fs/promises");
+  try {
+    return JSON.parse(await readFile(path, "utf8")) as T;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+/**
+ * Replaces the file in one step: a temp file beside it at mode 0600, then a rename, so a crash
+ * leaves the old content or the new, never half of it. Creates missing directories at mode 0700.
+ */
+async function writeJson(path: string, value: unknown): Promise<void> {
+  const { mkdir, rename, writeFile } = await import("node:fs/promises");
+  const { dirname } = await import("node:path");
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const temp = `${path}.${crypto.randomUUID()}.tmp`;
+  await writeFile(temp, JSON.stringify(value), { mode: 0o600 });
+  await rename(temp, path);
+}
+
+/**
+ * A `PairingStore` that keeps grants and sessions in a JSON file at `path`, so a device stays paired
+ * across machine restarts. It holds hashes only, as every store does. Tickets live seconds and stay
+ * in memory. Each change is made in memory first, which keeps consumes single-use under concurrency,
+ * and resolves once a write that started after it has finished. One process per file.
+ */
+export async function filePairingStore(path: string): Promise<PairingStore> {
+  const memory = memoryPairingStore((await readJson<PairingRecords>(path)) ?? undefined);
+  let running: Promise<unknown> = Promise.resolve();
+  let queued: Promise<void> | null = null;
+  // Changes that land while a write runs share the next one.
+  const save = (): Promise<void> => {
+    queued ??= running.then(async () => {
+      queued = null;
+      await writeJson(path, await memory.list());
+    });
+    // A failed write rejects the changes that waited on it; the next change still gets its own.
+    running = queued.catch(() => {});
+    return queued;
+  };
+  const persist = async <T>(change: Promise<T>): Promise<T> => {
+    const result = await change;
+    await save();
+    return result;
+  };
+
+  return {
+    ...memory,
+    putGrant: (grant) => persist(memory.putGrant(grant)),
+    consumeGrant: (secretHash, now) => persist(memory.consumeGrant(secretHash, now)),
+    putSession: (session) => persist(memory.putSession(session)),
+    touchSession: (id, now) => persist(memory.touchSession(id, now)),
+    revoke: (id, now) => persist(memory.revoke(id, now)),
+  };
+}
+
+/**
+ * The machine's key pair from a private JWK file at `path`, created on first use at mode 0600. The
+ * thumbprint in pairing links stays the same across restarts only while this file does.
+ */
+export async function loadMachineKey(path: string): Promise<KeyPair> {
+  const saved = await readJson<PrivateJwk>(path);
+  if (saved) return importKeyPair(saved);
+  const created = await createKeyPair({ extractable: true });
+  await writeJson(path, await exportKeyPair(created));
+  return created;
+}

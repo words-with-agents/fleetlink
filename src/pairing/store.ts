@@ -15,10 +15,19 @@ function find<T>(records: Iterable<T>, hashOf: (record: T) => string, hash: stri
   return match;
 }
 
-/** A `PairingStore` in `Map`s. Lost on restart, so paired devices must pair again. */
-export function memoryPairingStore(): PairingStore {
-  const grants = new Map<string, GrantRecord>();
-  const sessions = new Map<string, SessionRecord>();
+/** Grants and sessions as `PairingStore.list` returns them, the part of a store worth keeping. */
+export interface PairingRecords {
+  readonly grants: readonly GrantRecord[];
+  readonly sessions: readonly SessionRecord[];
+}
+
+/**
+ * A `PairingStore` in `Map`s, starting from `saved` when given. Nothing survives a restart, so
+ * paired devices must pair again; `filePairingStore` keeps them on Node.
+ */
+export function memoryPairingStore(saved?: PairingRecords): PairingStore {
+  const grants = new Map(saved?.grants.map((grant) => [grant.id, grant]));
+  const sessions = new Map(saved?.sessions.map((session) => [session.id, session]));
   const tickets = new Set<TicketRecord>();
 
   return {
