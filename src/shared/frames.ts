@@ -2,7 +2,7 @@
 // On a route that needs the envelope, the socket carries `env-open`, `env-accept` and then only
 // `sealed` frames, whose plaintext is one of the stream frames below.
 import { DEFAULTS } from "./wire.ts";
-import { isErrorCode, type WireError } from "./errors.ts";
+import { isErrorCode, isHostErrorCode, type WireError } from "./errors.ts";
 import type { PublicJwk } from "./keys.ts";
 import type { RouteEndpoint } from "./route.ts";
 
@@ -245,7 +245,7 @@ export function isPublicJwk(value: unknown): value is PublicJwk {
 function isWireError(value: unknown): value is WireError {
   return (
     isObject(value) &&
-    isErrorCode(value.code) &&
+    (isErrorCode(value.code) || isHostErrorCode(value.code)) &&
     typeof value.message === "string" &&
     typeof value.traceId === "string"
   );

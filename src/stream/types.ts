@@ -19,7 +19,7 @@ export interface RequestContext {
   readonly deadline: number;
 }
 
-/** A host request handler. Throw a `FleetlinkError` for a coded failure; anything else is `handler_error`. */
+/** A host request handler. Throw a `FleetlinkError`, with a `host:` code for a refusal of your own; anything else is `handler_error`. */
 export type Handler = (params: unknown, context: RequestContext) => unknown;
 
 /** Host methods by name. Built-in names are reserved. */

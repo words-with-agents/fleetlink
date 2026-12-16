@@ -578,9 +578,14 @@ describe("machine endpoint sockets", () => {
         broken: () => {
           throw new Error("/home/someone/secret");
         },
+        malformed: () => {
+          throw new FleetlinkError("host:Not a code", "x");
+        },
       },
     });
     const client = await open();
+    client.request("3", "malformed");
+    expect((await client.response("3")).error).toMatchObject({ code: "handler_error" });
     client.request("1", "busy");
     expect((await client.response("1")).error).toEqual({
       code: "host:session_busy",

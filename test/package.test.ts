@@ -107,8 +107,8 @@ it("bundles a page's imports for the browser with no node: module in the output"
   try {
     writeFileSync(join(dir, "page.mjs"), page);
     const fromTsdown = createRequire(createRequire(join(root, "package.json")).resolve("tsdown"));
-    const { rolldown } = (await import(fromTsdown.resolve("rolldown"))) as Rolldown;
-    const bundle = await rolldown({
+    const bundler = (await import(fromTsdown.resolve("rolldown"))) as Rolldown;
+    const bundle = await bundler.rolldown({
       input: join(dir, "page.mjs"),
       platform: "browser",
       cwd: root,

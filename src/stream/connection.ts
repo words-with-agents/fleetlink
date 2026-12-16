@@ -4,7 +4,13 @@
 // One admitted socket: ticket or envelope admission, `hello`, heartbeats, subscriptions with replay,
 // and requests with scope checks and deadlines. Works on any `WebSocketLike`.
 import type { Clock } from "../shared/clock.ts";
-import { FleetlinkError, isFleetlinkError, type ErrorCode } from "../shared/errors.ts";
+import {
+  FleetlinkError,
+  isErrorCode,
+  isFleetlinkError,
+  isHostErrorCode,
+  type ErrorCode,
+} from "../shared/errors.ts";
 import {
   BUILT_IN_METHODS,
   CLOSE_CODES,
@@ -106,7 +112,9 @@ interface Outcome {
 }
 
 const fleetlinkError = (error: unknown, fallback: ErrorCode): FleetlinkError =>
-  isFleetlinkError(error) ? error : new FleetlinkError(fallback, fallback, { cause: error });
+  isFleetlinkError(error) && (isErrorCode(error.code) || isHostErrorCode(error.code))
+    ? error
+    : new FleetlinkError(fallback, fallback, { cause: error });
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);

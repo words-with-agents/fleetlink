@@ -227,8 +227,10 @@ A grant carries scopes (non-empty, no duplicates), the session inherits them, an
 | 404    | `not_found`, `unknown_method`                                                                                                                                                     |
 | 429    | `rate_limited`, `tunnel_limit_exceeded`                                                                                                                                           |
 | 502    | `cloudflare_api_error`, `tunnel_provision_failed`, `tunnel_deprovision_failed`                                                                                                    |
-| 504    | `timeout`, `deadline_exceeded`                                                                                                                                                    |
+| 504    | `timeout`, `deadline_exceeded`, `tunnel_ready_timeout`                                                                                                                            |
 | 500    | everything else: `handler_error`, `connection_closed`, `no_route`, `probe_failed`, `machine_mismatch`, `route_publish_failed`, `cloudflared_*`, `tunnel_exited`, `internal_error` |
+
+A host handler refuses with a code of its own by throwing `new FleetlinkError("host:session_busy", message)`: `host:`, then 1 to 64 of `a-z`, `0-9`, `_`, `.` and `-`, starting with a letter or digit. It reaches the device in the `res` frame and ends the handler's span unchanged. A malformed host code, like any other throw, becomes `handler_error`.
 
 ## Defaults
 

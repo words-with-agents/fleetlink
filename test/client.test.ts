@@ -11,7 +11,7 @@ import {
 } from "../src/envelope/index.ts";
 import { createKeyPair } from "../src/identity/index.ts";
 import { loopbackRoute } from "../src/routes/loopback.ts";
-import type { FleetlinkError } from "../src/shared/errors.ts";
+import { FleetlinkError, isHostError } from "../src/shared/errors.ts";
 import type { KeyPair } from "../src/shared/keys.ts";
 import type { Route, RouteEndpoint } from "../src/shared/route.ts";
 import type { SpanRecorder } from "../src/shared/trace.ts";
@@ -162,6 +162,9 @@ async function startMachine(
       return new Promise((_, reject) =>
         context.signal.addEventListener("abort", () => reject(context.signal.reason)),
       );
+    },
+    busy: () => {
+      throw new FleetlinkError("host:session_busy", "The session is busy.");
     },
     slow: () => {
       count("slow");
@@ -388,6 +391,15 @@ describe("connect", () => {
     machine.log.append("t", 2);
     await until(() => messages.length === 3, "the event after failback");
     expect(messages.map((message) => message.kind)).toEqual(["snapshot", "event", "event"]);
+  });
+
+  it("hands the caller a host's own refusal code", async () => {
+    const machine = await startMachine();
+    const opened = await open(machine);
+    await waitOpen(opened);
+    const error = await opened.connection.request("busy").catch((reason: unknown) => reason);
+    expect(isHostError(error, "host:session_busy")).toBe(true);
+    expect((error as Error).message).toBe("The session is busy.");
   });
 
   it("times out a request on its own clock with the request's trace id", async () => {

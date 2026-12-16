@@ -299,7 +299,7 @@ describe("tunnelRoute", () => {
     for (const id of ["quick-tunnel", "managed-tunnel"] as const) {
       const route = tunnelRoute(id);
       expect(route).toMatchObject({ id, needsEnvelope: true });
-      expect(route.publish).toBeUndefined();
+      expect(route).not.toHaveProperty("publish");
     }
     expect(tunnelEndpoint("quick-tunnel", "https://calm-river.trycloudflare.com")).toEqual({
       route: "quick-tunnel",
