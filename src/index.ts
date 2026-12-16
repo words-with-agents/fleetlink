@@ -6,11 +6,15 @@ export {
   type ErrorCode,
   errorStatus,
   FleetlinkError,
+  type HostErrorCode,
   isErrorCode,
   isFleetlinkError,
+  isHostError,
+  isHostErrorCode,
   PROOF_FAILURE_CODES,
   type ProofFailureCode,
   type WireError,
+  type WireErrorCode,
 } from "./shared/errors.ts";
 export {
   BUILT_IN_METHODS,
