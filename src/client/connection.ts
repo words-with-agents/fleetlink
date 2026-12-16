@@ -138,7 +138,7 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
   const Socket = options.WebSocket ?? (globalThis.WebSocket as WebSocketConstructor);
   const random = options.random ?? Math.random;
   const recorder = options.trace;
-  const endpoints = options.endpoints ?? credential.endpoints;
+  let endpoints = options.endpoints ?? credential.endpoints;
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULTS.requestTimeoutMs;
 
   let status: ConnectionStatus = {
@@ -149,6 +149,7 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
     error: null,
   };
   const stateListeners = new Set<(status: ConnectionStatus) => void>();
+  const endpointListeners = new Set<(endpoints: readonly RouteEndpoint[]) => void>();
   const subscriptions = new Map<string, Subscription>();
   const waiting = new Set<Outgoing>();
   let live: Live | null = null;
@@ -182,6 +183,24 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
     for (const listener of subscription.listeners) {
       try {
         listener(message);
+      } catch (error) {
+        report(error);
+      }
+    }
+  };
+
+  const learn = (announced: readonly RouteEndpoint[]) => {
+    const same = (a: RouteEndpoint, b: RouteEndpoint) =>
+      a.route === b.route && a.httpUrl === b.httpUrl && a.wsUrl === b.wsUrl;
+    const merged = [
+      ...announced,
+      ...endpoints.filter((old) => !announced.some((e) => same(e, old))),
+    ];
+    if (JSON.stringify(merged) === JSON.stringify(endpoints)) return;
+    endpoints = merged;
+    for (const listener of endpointListeners) {
+      try {
+        listener(merged);
       } catch (error) {
         report(error);
       }
@@ -403,6 +422,8 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
         return session.transport.send({ t: "pong", ts: frame.ts });
       case "pong":
         return;
+      case "endpoints":
+        return learn(frame.endpoints);
       case "res": {
         const outgoing = session.pending.get(frame.id);
         if (!outgoing) return;
@@ -646,6 +667,7 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
       abort.signal.throwIfAborted();
       clock.clearTimeout(attemptTimer);
       connectSpan.end("ok");
+      if (hello.endpoints) learn(hello.endpoints);
       const session = goLive(opened, transport, endpoint, hello);
       onClose = (code, reason) => drop(session, closeError(code, reason));
     } catch (error) {
@@ -701,6 +723,7 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
     subscriptions.clear();
     setStatus({ state: "closed", retryAt: null });
     stateListeners.clear();
+    endpointListeners.clear();
   };
 
   void run();
@@ -715,11 +738,18 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
     get status() {
       return status;
     },
+    get endpoints() {
+      return endpoints;
+    },
     subscribe,
     request,
     onState(listener) {
       stateListeners.add(listener);
       return () => stateListeners.delete(listener);
+    },
+    onEndpoints(listener) {
+      endpointListeners.add(listener);
+      return () => endpointListeners.delete(listener);
     },
     close,
   };

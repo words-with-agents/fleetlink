@@ -17,6 +17,7 @@ import {
   type StreamFrame,
   type SubscribeResult,
 } from "../shared/frames.ts";
+import type { RouteEndpoint } from "../shared/route.ts";
 import type { WebSocketLike } from "../shared/socket.ts";
 import type { ActiveSpan, Span, SpanRecorder } from "../shared/trace.ts";
 import { DEFAULTS, machineDeadlineMs } from "../shared/wire.ts";
@@ -35,6 +36,8 @@ export interface ConnectionDeps {
   readonly recorder: SpanRecorder | undefined;
   readonly clock: Clock;
   readonly heartbeatMs: number;
+  /** The endpoints the machine publishes now, for `hello`. */
+  readonly endpoints: () => readonly RouteEndpoint[];
   /** Refuses an envelope nonce seen before. */
   readonly freshNonce: (input: { thumbprint: string; nonce: string; iat: number }) => boolean;
 }
@@ -46,6 +49,8 @@ export type Admission =
 export interface Connection {
   /** Null until the socket is admitted. */
   readonly sessionId: string | null;
+  /** Tells an admitted device the machine's endpoints changed. */
+  announce(endpoints: readonly RouteEndpoint[]): void;
   close(code: number, reason: string): void;
 }
 
@@ -93,6 +98,9 @@ export function openConnection(
   const connection: Connection = {
     get sessionId() {
       return session?.sessionId ?? null;
+    },
+    announce(endpoints) {
+      if (session) send({ t: "endpoints", endpoints });
     },
     close(code, reason) {
       if (socket.readyState < 2) socket.close(code, reason);
@@ -411,6 +419,7 @@ export function openConnection(
     session = admitted;
     clock.clearTimeout(handshakeTimer);
     connectSpan.annotate({ session: admitted.sessionId });
+    const endpoints = deps.endpoints();
     send({
       t: "hello",
       v: 1,
@@ -419,6 +428,7 @@ export function openConnection(
       scopes: admitted.scopes,
       machine: pairing.machineThumbprint,
       heartbeatMs: deps.heartbeatMs,
+      ...(endpoints.length > 0 ? { endpoints } : {}),
       trace: formatTraceparent(connectSpan.context),
     });
     heartbeat = clock.setTimeout(tick, deps.heartbeatMs);

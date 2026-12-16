@@ -118,6 +118,8 @@ export interface Connection {
   readonly state: ConnectionState;
   readonly route: RouteEndpoint | null;
   readonly status: ConnectionStatus;
+  /** What the next attempt probes: the endpoints the machine announced, then the ones it had before. */
+  readonly endpoints: readonly RouteEndpoint[];
   /**
    * Subscribes now, or on the next `open`. Returns the unsubscribe. Listeners of one topic share
    * one machine subscription; a listener that joins a live topic gets the messages after it joined.
@@ -133,6 +135,11 @@ export interface Connection {
    */
   request<T = unknown>(method: string, params?: unknown, options?: RequestOptions): Promise<T>;
   onState(listener: (status: ConnectionStatus) => void): () => void;
+  /**
+   * Called when the machine announces endpoints that change `endpoints`. Persist them with the
+   * credential, so the next page load still finds a machine whose route was renamed.
+   */
+  onEndpoints(listener: (endpoints: readonly RouteEndpoint[]) => void): () => void;
   /** Closes the socket and stops reconnecting. Pending requests reject with `connection_closed`. */
   close(): void;
 }

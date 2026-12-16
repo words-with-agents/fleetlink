@@ -13,6 +13,13 @@ import { fromBase64Url, sha256Base64Url, toBase64Url } from "../src/shared/encod
 const trace = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
 const jwk = { kty: "EC", crv: "P-256", x: "AAAA", y: "BBBB" } as const;
 
+const endpoint = {
+  route: "loopback",
+  httpUrl: "http://127.0.0.1:4000",
+  wsUrl: "ws://127.0.0.1:4000/fleetlink/ws",
+  needsEnvelope: false,
+};
+
 const valid: Frame[] = [
   {
     t: "hello",
@@ -23,6 +30,17 @@ const valid: Frame[] = [
     machine: "m",
     heartbeatMs: 15_000,
   },
+  {
+    t: "hello",
+    v: 1,
+    epoch: "e1",
+    sessionId: "s1",
+    scopes: ["read"],
+    machine: "m",
+    heartbeatMs: 15_000,
+    endpoints: [endpoint],
+  },
+  { t: "endpoints", endpoints: [endpoint] },
   { t: "snapshot", topic: "sessions", seq: 0, data: null },
   { t: "event", topic: "sessions", seq: 1, data: { a: 1 }, at: 1, trace },
   { t: "gap", topic: "sessions", from: 3, oldest: 10, head: 20 },
@@ -64,6 +82,11 @@ describe("parseFrame", () => {
     ["not JSON", "{"],
     ["unknown type", JSON.stringify({ t: "nope" })],
     ["an array", "[]"],
+    ["endpoints without a url", JSON.stringify({ t: "endpoints", endpoints: [{ route: "x" }] })],
+    [
+      "endpoints with a bad url",
+      JSON.stringify({ t: "endpoints", endpoints: [{ ...endpoint, httpUrl: "not a url" }] }),
+    ],
     ["event with seq 0", JSON.stringify({ t: "event", topic: "a", seq: 0, data: 1, at: 1 })],
     ["event without data", JSON.stringify({ t: "event", topic: "a", seq: 1, at: 1 })],
     ["req without trace", JSON.stringify({ t: "req", id: "1", method: "m", timeoutMs: 1 })],
@@ -87,7 +110,13 @@ describe("parseFrame", () => {
         trace,
       }),
     ],
-    ["env-open with a private key", JSON.stringify({ ...valid[9], client: { ...jwk, d: "AAAA" } })],
+    [
+      "env-open with a private key",
+      JSON.stringify({
+        ...valid.find((frame) => frame.t === "env-open"),
+        client: { ...jwk, d: "AAAA" },
+      }),
+    ],
     ["sealed with a negative counter", JSON.stringify({ t: "sealed", n: -1, d: "Y3Q" })],
   ])("rejects %s", (_name, text) => {
     expect(parseFrame(text)).toBeNull();

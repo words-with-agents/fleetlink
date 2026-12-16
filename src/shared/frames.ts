@@ -4,6 +4,7 @@
 import { DEFAULTS } from "./wire.ts";
 import { isErrorCode, type WireError } from "./errors.ts";
 import type { PublicJwk } from "./keys.ts";
+import type { RouteEndpoint } from "./route.ts";
 
 /** First frame on every socket, machine to device, once the socket is authenticated. */
 export interface HelloFrame {
@@ -17,7 +18,18 @@ export interface HelloFrame {
   readonly machine: string;
   /** The machine pings this often; silence for twice as long means the socket is dead. */
   readonly heartbeatMs: number;
+  /**
+   * The endpoints the machine publishes now, in its order of preference. The device merges them into
+   * what it probes, so a route renamed after pairing still reaches the machine.
+   */
+  readonly endpoints?: readonly RouteEndpoint[];
   readonly trace?: string;
+}
+
+/** Machine to device, after `hello`: the machine's published endpoints changed. Same use as `hello.endpoints`. */
+export interface EndpointsFrame {
+  readonly t: "endpoints";
+  readonly endpoints: readonly RouteEndpoint[];
 }
 
 /** A topic's state at `seq`, sent on subscribe without a usable cursor. Events with `seq` above it follow. */
@@ -96,6 +108,7 @@ export interface PongFrame {
 /** Frames that travel in the clear on private routes, and inside `sealed` frames on public ones. */
 export type StreamFrame =
   | HelloFrame
+  | EndpointsFrame
   | SnapshotFrame
   | EventFrame
   | GapFrame
@@ -201,6 +214,19 @@ const isTrace = (value: unknown): value is string =>
 const optionalTrace = (value: unknown) => value === undefined || isTrace(value);
 const isStrings = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every((item) => typeof item === "string");
+const isEndpoints = (value: unknown): value is RouteEndpoint[] =>
+  Array.isArray(value) &&
+  value.every(
+    (item) =>
+      isObject(item) &&
+      isText(item.route) &&
+      isText(item.httpUrl) &&
+      URL.canParse(item.httpUrl) &&
+      isText(item.wsUrl) &&
+      URL.canParse(item.wsUrl) &&
+      typeof item.needsEnvelope === "boolean",
+  );
+
 const isBase64Url = (value: unknown): value is string =>
   typeof value === "string" && /^[A-Za-z0-9_-]+$/.test(value);
 
@@ -233,7 +259,9 @@ const validators: Record<Frame["t"], (frame: Fields) => boolean> = {
     isStrings(f.scopes) &&
     isText(f.machine) &&
     isTime(f.heartbeatMs) &&
+    (f.endpoints === undefined || isEndpoints(f.endpoints)) &&
     optionalTrace(f.trace),
+  endpoints: (f) => isEndpoints(f.endpoints),
   snapshot: (f) => isText(f.topic) && isSeq(f.seq) && "data" in f && optionalTrace(f.trace),
   event: (f) =>
     isText(f.topic) &&

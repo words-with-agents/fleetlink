@@ -118,19 +118,22 @@ Only origins in `allowedOrigins` get CORS headers; a socket upgrade with any oth
 
 One JSON text message per frame, discriminated by `t`, at most 1 MiB. A message that fails `parseFrame` closes the socket with 4400.
 
-| `t`          | Direction | Fields                                                                                  |
-| ------------ | --------- | --------------------------------------------------------------------------------------- |
-| `hello`      | M → D     | `v: 1`, `epoch`, `sessionId`, `scopes`, `machine` (thumbprint), `heartbeatMs`, `trace?` |
-| `snapshot`   | M → D     | `topic`, `seq`, `data`, `trace?`                                                        |
-| `event`      | M → D     | `topic`, `seq` (from 1 per topic, no gaps), `data`, `at` (ms), `trace?`                 |
-| `gap`        | M → D     | `topic`, `from`, `oldest`, `head`, `trace?`; a `snapshot` follows                       |
-| `req`        | D → M     | `id`, `method`, `params?`, `timeoutMs` (> 0), `trace` (traceparent)                     |
-| `res`        | M → D     | `id`, `ok: true`, `result?`, `trace` or `id`, `ok: false`, `error`, `trace`             |
-| `ping`       | both      | `ts`                                                                                    |
-| `pong`       | both      | `ts`, echoed                                                                            |
-| `env-open`   | D → M     | `v: 1`, `sessionId`, `client` (JWK), `epk` (JWK), `nonce`, `iat` (s), `sig`             |
-| `env-accept` | M → D     | `v: 1`, `epk` (JWK), `nonce`, `sig`                                                     |
-| `sealed`     | both      | `n` (counter from 0 per direction), `d` (base64url ciphertext + tag)                    |
+| `t`          | Direction | Fields                                                                                                |
+| ------------ | --------- | ----------------------------------------------------------------------------------------------------- |
+| `hello`      | M → D     | `v: 1`, `epoch`, `sessionId`, `scopes`, `machine` (thumbprint), `heartbeatMs`, `endpoints?`, `trace?` |
+| `endpoints`  | M → D     | `endpoints` (`RouteEndpoint[]`), after `hello`, when the machine's published endpoints change         |
+| `snapshot`   | M → D     | `topic`, `seq`, `data`, `trace?`                                                                      |
+| `event`      | M → D     | `topic`, `seq` (from 1 per topic, no gaps), `data`, `at` (ms), `trace?`                               |
+| `gap`        | M → D     | `topic`, `from`, `oldest`, `head`, `trace?`; a `snapshot` follows                                     |
+| `req`        | D → M     | `id`, `method`, `params?`, `timeoutMs` (> 0), `trace` (traceparent)                                   |
+| `res`        | M → D     | `id`, `ok: true`, `result?`, `trace` or `id`, `ok: false`, `error`, `trace`                           |
+| `ping`       | both      | `ts`                                                                                                  |
+| `pong`       | both      | `ts`, echoed                                                                                          |
+| `env-open`   | D → M     | `v: 1`, `sessionId`, `client` (JWK), `epk` (JWK), `nonce`, `iat` (s), `sig`                           |
+| `env-accept` | M → D     | `v: 1`, `epk` (JWK), `nonce`, `sig`                                                                   |
+| `sealed`     | both      | `n` (counter from 0 per direction), `d` (base64url ciphertext + tag)                                  |
+
+`hello.endpoints` and the `endpoints` frame carry the endpoints the machine publishes now, in its order of preference. The device probes them first on its next attempt, keeps the endpoints it had after them, and hands the merged list to the host app to store with the credential, so a route renamed after pairing (a new tunnel name) still reaches the machine.
 
 The machine pings every `heartbeatMs` (15 s); silence for twice that means the socket is dead. The machine answers a `req` within `machineDeadlineMs(timeoutMs)`: `timeoutMs − 1000`, or half when `timeoutMs` ≤ 2000. Default `timeoutMs` is 15000.
 

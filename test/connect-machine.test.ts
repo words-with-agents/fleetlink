@@ -136,3 +136,39 @@ describe("traces across the socket", () => {
     expect(machineConnect?.parentId).toBe(clientConnect?.spanId);
   });
 });
+
+describe("endpoints the machine announces", () => {
+  it("reconnects through an endpoint announced after pairing when the paired one dies", async () => {
+    const pairing = await authority();
+    const box = await machine(pairing);
+    const a = await box.publish();
+    const b = await box.publish();
+    const connection = open(await pair(pairing, [a.endpoint]));
+    const announced: Array<readonly RouteEndpoint[]> = [];
+    connection.onEndpoints((list) => announced.push(list));
+    await until(() => connection.state === "open", "open through A");
+    expect(connection.route?.httpUrl).toBe(a.endpoint.httpUrl);
+
+    box.endpoint.setEndpoints([b.endpoint]);
+    await until(() => announced.length > 0, "announced endpoints");
+    expect(connection.endpoints).toEqual([b.endpoint, a.endpoint]);
+    expect(announced.at(-1)).toEqual([b.endpoint, a.endpoint]);
+
+    await a.listener.close();
+    await until(
+      () => connection.state === "open" && connection.route?.httpUrl === b.endpoint.httpUrl,
+      "open through B",
+    );
+  });
+
+  it("sends the current endpoints in hello", async () => {
+    const pairing = await authority();
+    const box = await machine(pairing);
+    const a = await box.publish();
+    const b = await box.publish();
+    box.endpoint.setEndpoints([a.endpoint, b.endpoint]);
+    const connection = open(await pair(pairing, [a.endpoint]));
+    await until(() => connection.state === "open", "open");
+    expect(connection.endpoints).toEqual([a.endpoint, b.endpoint]);
+  });
+});

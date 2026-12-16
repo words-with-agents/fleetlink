@@ -1,7 +1,7 @@
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import type { Clock } from "../shared/clock.ts";
-import type { LoopbackOrigin } from "../shared/route.ts";
+import type { LoopbackOrigin, RouteEndpoint } from "../shared/route.ts";
 import type { WebSocketLike } from "../shared/socket.ts";
 import type { SpanRecorder, TraceContext } from "../shared/trace.ts";
 import type { Exposure } from "../shared/wire.ts";
@@ -67,6 +67,8 @@ export interface MachineEndpointOptions {
    * (`tailscale serve`). Pass the `httpUrl`s of the endpoints in your pairing links.
    */
   readonly publishedOrigins?: () => readonly string[];
+  /** The endpoints the machine is published at now; see `MachineEndpoint.setEndpoints`. Default none. */
+  readonly endpoints?: readonly RouteEndpoint[];
   /** Default `DEFAULTS.heartbeatMs`. */
   readonly heartbeatMs?: number;
   /** Redeem calls per client address per window. Default `DEFAULTS.redeemLimit`. */
@@ -112,6 +114,12 @@ export interface MachineEndpoint {
   acceptSocket(socket: WebSocketLike, request: Request, options?: ServeOptions): void;
   /** Node: a `node:http` server on a loopback port serving `fetch` and `handleUpgrade`. */
   listen(options?: ListenOptions): Promise<MachineListener>;
+  /**
+   * The endpoints the machine is published at now, in order of preference. Paired devices learn them
+   * in `hello` and, while connected, in an `endpoints` frame, so a route that gets a new name after
+   * pairing still reaches them. Call it from each route's `onEndpoint` and after every `publish`.
+   */
+  setEndpoints(endpoints: readonly RouteEndpoint[]): void;
   /** Closes listeners and sockets (`1001`) and stops heartbeats. */
   close(): Promise<void>;
 }

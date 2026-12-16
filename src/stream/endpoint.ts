@@ -5,7 +5,7 @@ import type { Duplex } from "node:stream";
 import { systemClock } from "../shared/clock.ts";
 import { FleetlinkError } from "../shared/errors.ts";
 import { BUILT_IN_METHODS, CLOSE_CODES } from "../shared/frames.ts";
-import { isLoopbackHost } from "../shared/route.ts";
+import { isLoopbackHost, type RouteEndpoint } from "../shared/route.ts";
 import type { WebSocketLike } from "../shared/socket.ts";
 import {
   DEFAULTS,
@@ -40,6 +40,7 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
   const connections = new Set<Connection>();
   const listeners = new Set<MachineListener>();
   const nonces = new Map<string, number>();
+  let endpoints: readonly RouteEndpoint[] = [...(options.endpoints ?? [])];
   const nonceWindowMs = (DEFAULTS.proofMaxAgeSeconds + DEFAULTS.proofClockSkewSeconds) * 1000;
 
   const deps: ConnectionDeps = {
@@ -51,6 +52,7 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
     recorder,
     clock,
     heartbeatMs: options.heartbeatMs ?? DEFAULTS.heartbeatMs,
+    endpoints: () => endpoints,
     freshNonce({ thumbprint, nonce }) {
       const now = clock.now();
       for (const [key, expiresAt] of nonces) if (expiresAt <= now) nonces.delete(key);
@@ -207,6 +209,10 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
       upgrade(request, socket, head, serveOptions?.exposure ?? "private"),
     acceptSocket,
     listen,
+    setEndpoints(list) {
+      endpoints = [...list];
+      for (const connection of connections) connection.announce(endpoints);
+    },
     async close() {
       stopRevocations();
       for (const connection of connections)
