@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { FleetlinkError } from "../src/shared/errors.ts";
-import type { SpanRecorder } from "../src/shared/trace.ts";
+import type { Span, SpanRecorder } from "../src/shared/trace.ts";
+import { startSpan } from "../src/trace/index.ts";
 import {
   CLOSE_CODES,
   createEventLog,
@@ -646,6 +647,59 @@ describe("machine endpoint sockets", () => {
     await client.next();
     clock.advance(1_000);
     expect(await client.closed).toEqual({ code: CLOSE_CODES.goingAway, reason: "timeout" });
+  });
+
+  it("gives trace.get a session's own traces, with spans that end later, and no other's", async () => {
+    const recorder = memoryRecorder();
+    let finish!: () => void;
+    const { client: open, pairing } = await start({
+      trace: recorder,
+      handlers: {
+        echo: (params, context) => {
+          const late = startSpan(recorder, { parent: context.trace, hop: "handler", name: "late" });
+          finish = () => late.end("ok");
+          return params;
+        },
+      },
+    });
+    pairing.addSession("s2", ["read"]);
+    const owner = await open("s1");
+    const other = await open("s2");
+    owner.request("1", "echo", 1);
+    await owner.response("1");
+    finish();
+    owner.request("2", "trace.get", { traceId: CLIENT_TRACE_ID });
+    const names = ((await owner.response("2")).result as { spans: Span[] }).spans.map(
+      (s) => s.name,
+    );
+    expect(names).toEqual(expect.arrayContaining(["machine.request", "handler.echo", "late"]));
+    // Sending a request under the learned trace id does not make it the other session's.
+    other.request("3", "trace.get", { traceId: CLIENT_TRACE_ID });
+    expect((await other.response("3")).result).toEqual({ spans: [] });
+  });
+
+  it("closes at a session expiry past 2^31 ms with steps the timer can take", async () => {
+    const real = fakeClock();
+    const delays: number[] = [];
+    const clock = {
+      ...real,
+      setTimeout: (callback: () => void, ms: number) => {
+        delays.push(ms);
+        return real.setTimeout(callback, ms);
+      },
+    };
+    const { client: open, pairing } = await start({ clock, heartbeatMs: 40 * 86_400_000 });
+    Object.assign(pairing.addSession("long", ["read"]), {
+      expiresAt: clock.now() + 30 * 86_400_000,
+    });
+    const client = await open("long");
+    real.advance(30 * 86_400_000 - 1);
+    expect(client.socket.readyState).toBe(WebSocket.OPEN);
+    real.advance(1);
+    expect(await client.closed).toEqual({ code: CLOSE_CODES.revoked, reason: "session_invalid" });
+    expect(Math.max(...delays.filter((ms) => ms < 40 * 86_400_000))).toBeLessThanOrEqual(
+      2 ** 31 - 1,
+    );
   });
 
   it("keeps working when the span recorder throws", async () => {

@@ -15,7 +15,12 @@ import {
   TRACEPARENT_QUERY_PARAM,
   type Exposure,
 } from "../shared/wire.ts";
-import { openConnection, type Connection, type ConnectionDeps } from "./connection.ts";
+import {
+  createTraceOwners,
+  openConnection,
+  type Connection,
+  type ConnectionDeps,
+} from "./connection.ts";
 import { createHttpHandler } from "./http.ts";
 import { parseTraceparent, startSpan } from "../trace/index.ts";
 import type {
@@ -70,6 +75,7 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
     clock,
     heartbeatMs: options.heartbeatMs ?? DEFAULTS.heartbeatMs,
     endpoints: () => endpoints,
+    traces: createTraceOwners(recorder),
     handshakeTimeoutMs: options.handshakeTimeoutMs ?? DEFAULTS.handshakeTimeoutMs,
     freshNonce({ thumbprint, nonce }) {
       const now = clock.now();
