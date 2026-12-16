@@ -91,19 +91,21 @@ Neither browsers nor Node's `WebSocket` can set headers on an upgrade, so the de
 
 ### DPoP proofs (RFC 9449)
 
-| Part    | Value                                                                                                                                                                |
-| ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Header  | `{ typ: "dpop+jwt", alg: "ES256", jwk: <device public JWK> }`                                                                                                        |
-| Payload | `{ htm, htu, jti, iat, ath? }`. `htu` has no query or fragment. `ath` = base64url SHA-256 of the access token, required when one is sent                             |
-| Window  | `iat` at most 300 s old, at most 5 s ahead                                                                                                                           |
-| Replay  | each `(thumbprint, jti)` once within the window (`proof_replayed`)                                                                                                   |
-| `htu`   | the request's path on an origin the machine knows: a listener's own origin or a published endpoint's `httpUrl`, never one built from `Host` or a sealed body's claim |
+| Part    | Value                                                                                                                                                                            |
+| ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Header  | `{ typ: "dpop+jwt", alg: "ES256", jwk: <device public JWK> }`                                                                                                                    |
+| Payload | `{ htm, htu, jti, iat, ath? }`. `htu` has no query or fragment. `ath` = base64url SHA-256 of the access token, required when one is sent                                         |
+| Window  | `iat` at most 300 s old, at most 5 s ahead                                                                                                                                       |
+| Replay  | each `(thumbprint, jti)` once within the window (`proof_replayed`); ticket proofs are kept through the `PairingStore` until their window ends, so a restart does not forget them |
+| `htu`   | the request's path on an origin the machine knows: a listener's own origin or a published endpoint's `httpUrl`, never one built from `Host` or a sealed body's claim             |
 
 Failure codes: `missing_proof`, `malformed_proof`, `key_mismatch`, `method_mismatch`, `url_mismatch`, `access_token_hash_mismatch`, `time_window`, `invalid_signature`, `invalid_proof`.
 
 ### CORS and private network access
 
 Only origins in `allowedOrigins` get CORS headers; a socket upgrade with any other `Origin` gets 403 `origin_not_allowed`. Requests without `Origin` are allowed.
+
+A private listener answers a request or upgrade only when its `Host` is a loopback name or address or the host of an endpoint passed to `setEndpoints` (or the `endpoints` option); any other gets 403 `origin_not_allowed`, so a page on a DNS name rebound to 127.0.0.1 cannot read it. `tailscale serve` forwards the original `Host`, so a host calls `setEndpoints` after `publish` and before anything, a probe included, reaches the listener through the new endpoint. A public listener does not check `Host`.
 
 | Header                                 | Value                                            |
 | -------------------------------------- | ------------------------------------------------ |
@@ -116,7 +118,7 @@ Only origins in `allowedOrigins` get CORS headers; a socket upgrade with any oth
 
 ## WebSocket frames
 
-One JSON text message per frame, discriminated by `t`, at most 1 MiB. A message that fails `parseFrame` closes the socket with 4400.
+One JSON text message per frame, discriminated by `t`, at most 1 MiB. A message that fails `parseFrame` closes the socket with 4400, and so does one split into more than 1024 fragments. A close frame with a code a peer may not send (outside 1000–1003, 1007–1014 and 3000–4999) closes with 1002. The machine answers no ping while the peer has unread data waiting, and drops a socket that leaves more than 4 MiB unread.
 
 | `t`          | Direction | Fields                                                                                                |
 | ------------ | --------- | ----------------------------------------------------------------------------------------------------- |
@@ -143,7 +145,7 @@ The machine pings every `heartbeatMs` (15 s); silence for twice that means the s
 | ------------- | -------------------------- | ----------------------- | ----------------------------------------------------------------------------------- |
 | `subscribe`   | `{ topic, from?, epoch? }` | `{ topic, mode, head }` | `snapshot` (no cursor), replayed `event`s (`replay`), or `gap` + `snapshot` (`gap`) |
 | `unsubscribe` | `{ topic }`                | `{ topic }`             | no more frames for the topic                                                        |
-| `trace.get`   | `{ traceId }`              | `{ spans: Span[] }`     |                                                                                     |
+| `trace.get`   | `{ traceId }`              | `{ spans: Span[] }`     | only a trace this session's own `req` started; any other returns no spans           |
 
 `mode` is `gap` when `from` is older than the log holds, or `from` is above 0 and `epoch` is missing or differs from the current `hello.epoch`. Each topic keeps 1000 events.
 
@@ -157,7 +159,7 @@ The close reason is the error code.
 | 1001 | going away        | machine shutting down                                                                          |
 | 4400 | bad frame         | unparsable frame, a plaintext frame on a public socket, or a `sealed` frame that fails to open |
 | 4401 | unauthorized      | missing or used ticket, failed envelope handshake                                              |
-| 4403 | revoked           | session revoked or expired while open                                                          |
+| 4403 | revoked           | session revoked while open, or at the moment it expires (`session_invalid`)                    |
 | 4408 | handshake timeout | no `env-open` within 10 s on a public socket                                                   |
 | 4429 | rate limited      |                                                                                                |
 | 4500 | internal          |                                                                                                |
@@ -173,7 +175,9 @@ Transcripts are UTF-8, lines joined with `\n`, no trailing newline. `T(k)` is th
 | `env-open`   | device key  | `fleetlink-envelope-v1`, `open`, sessionId, machineThumbprint, `T(client)`, `T(epk_d)`, nonce_d, iat                   |
 | `env-accept` | machine key | `fleetlink-envelope-v1`, `accept`, sessionId, machineThumbprint, `T(client)`, `T(epk_d)`, `T(epk_m)`, nonce_d, nonce_m |
 
-The machine checks, in order: `T(client)` is bound to `sessionId`, the open signature, `iat` within the DPoP window, `(T(client), nonce_d)` not seen before. Any failure closes with 4401 and `envelope_bad_signature`, `envelope_handshake_failed` or `session_invalid`.
+The machine checks, in order: `T(client)` is bound to `sessionId`, the open signature, `iat` within the DPoP window, `(T(client), nonce_d)` not seen before. Any failure closes with 4401 and `envelope_bad_signature`, `envelope_handshake_failed` or `session_invalid`. Seen nonces live in memory only: an `env-open` replayed after a restart gains nothing, because the channel keys come from ECDH with `epk_d`, whose private key the replayer does not have.
+
+A public listener holds at most 32 sockets that are not yet admitted, and at most 4 from one client (the peer address, or `CF-Connecting-IP` when cloudflared is the loopback peer); more get 429 `rate_limited` on the upgrade.
 
 | Step      | Value                                                                                                                                                                    |
 | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -197,7 +201,7 @@ A frame that fails to open closes the socket with 4400 and the channel refuses e
 
 ## Tracing
 
-Every hop (`client`, `route`, `machine`, `handler`) records spans under one trace id. HTTP carries the parent in `traceparent` (the socket upgrade in `?traceparent=`); frames carry it in `trace`. The machine answers every HTTP call with `x-fleetlink-trace-id` and puts `traceId` in every error, so a person can quote it and `trace.get` returns the machine's spans.
+Every hop (`client`, `route`, `machine`, `handler`) records spans under one trace id. HTTP carries the parent in `traceparent` (the socket upgrade in `?traceparent=`); frames carry it in `trace`. The machine answers every HTTP call with `x-fleetlink-trace-id` and puts `traceId` in every error, so a person can quote it. `trace.get` returns the machine's spans of a trace the asking session's own request started, those that end after the answer included; a trace id seen anywhere else returns none. The machine remembers the last 256 such traces per session.
 
 | Span field                      | Meaning                                      |
 | ------------------------------- | -------------------------------------------- |
