@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
-import { fromBase64Url, fromUtf8, toBase64Url, utf8 } from "../src/shared/encoding.ts";
+import { toBase64Url } from "../src/shared/encoding.ts";
 import { FleetlinkError } from "../src/shared/errors.ts";
-import type { KeyPair, PublicJwk } from "../src/shared/keys.ts";
+import type { KeyPair } from "../src/shared/keys.ts";
 import type { Route, RouteEndpoint } from "../src/shared/route.ts";
 import type { SealedBox } from "../src/shared/wire.ts";
 import { createKeyPair, verifyProof } from "../src/identity/index.ts";
@@ -11,7 +11,7 @@ import {
   type PairingAuthority,
   type PairingLinkPayload,
 } from "../src/pairing/index.ts";
-import { redeemWith, type RedeemDeps } from "../src/pairing/redeem.ts";
+import { redeemPairing, redeemWith, type RedeemDeps } from "../src/pairing/redeem.ts";
 import { loopbackRoute } from "../src/routes/index.ts";
 import { createEventLog, createMachineEndpoint } from "../src/stream/index.ts";
 import { memoryRecorder } from "./stream-helpers.ts";
@@ -200,90 +200,54 @@ describe("redeemPairing on a private endpoint", () => {
 });
 
 describe("redeemPairing on an endpoint that needs the envelope", () => {
-  /** Stands in for `sealTo`: the box carries the plaintext, so the test can read what was sealed. */
-  function fakeEnvelope() {
-    const sealedTo: PublicJwk[] = [];
-    const deps: RedeemDeps = {
-      async sealTo(machineJwk, bytes) {
-        sealedTo.push(machineJwk);
-        const box: SealedBox = { v: 1, epk: machineJwk, iv: "request", ct: toBase64Url(bytes) };
-        return {
-          box,
-          openReply: async (reply) => {
-            expect(reply.iv).toBe("reply");
-            return fromBase64Url(reply.ct);
-          },
-        };
-      },
-    };
-    return { deps, sealedTo };
-  }
-
-  function publicMachine(authority: PairingAuthority) {
-    const bodies: unknown[] = [];
+  /** The real endpoint answering as a public listener, with every request body it saw. */
+  async function publicMachine() {
+    const { authority } = await machine();
+    const endpoint = createMachineEndpoint({
+      pairing: authority,
+      log: createEventLog(),
+      snapshot: () => undefined,
+      handlers: {},
+      scopesFor: () => [],
+    });
+    const bodies: string[] = [];
+    const answers: string[] = [];
     const headers: Headers[] = [];
     const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const request = new Request(input, init);
-      if (request.method === "GET") {
-        return Response.json({
-          v: 1,
-          machineJwk: authority.machineKey.publicJwk,
-          machineThumbprint: authority.machineThumbprint,
-          exposure: "public",
-        });
+      if (request.method === "POST") {
+        bodies.push(await request.clone().text());
+        headers.push(request.headers);
       }
-      const body = (await request.json()) as { sealed: SealedBox };
-      bodies.push(body);
-      headers.push(request.headers);
-      const plain = JSON.parse(fromUtf8(fromBase64Url(body.sealed.ct)));
-      const result = await authority.redeem({
-        secret: plain.secret,
-        proof: plain.proof,
-        method: "POST",
-        url: plain.htu,
-        label: plain.label,
-      });
-      const answer = {
-        sessionId: result.session.sessionId,
-        accessToken: result.accessToken,
-        tokenType: "DPoP",
-        scopes: result.session.scopes,
-        expiresAt: result.session.expiresAt,
-      };
-      const ct = toBase64Url(utf8(JSON.stringify(answer)));
-      return Response.json({ sealed: { ...body.sealed, iv: "reply", ct } });
+      const response = await endpoint.fetch(request, { exposure: "public" });
+      if (request.method === "POST") answers.push(await response.clone().text());
+      return response;
     }) as typeof globalThis.fetch;
-    return { fetch, bodies, headers };
+    return { authority, fetch, bodies, answers, headers };
   }
 
   it("seals the secret and the proof to the machine key and opens the sealed answer", async () => {
-    const { authority } = await machine();
+    const { authority, fetch, bodies, answers, headers } = await publicMachine();
     const key: KeyPair = await createKeyPair();
-    const { url } = await link(authority, PUBLIC);
-    const { deps, sealedTo } = fakeEnvelope();
-    const { fetch, bodies, headers } = publicMachine(authority);
+    const { url, grant } = await link(authority, PUBLIC);
 
-    const credential = await redeemWith(
-      { target: url, key, routes: [tunnelRoute], fetch, label: "Pixel" },
-      deps,
-    );
-
-    expect(sealedTo).toEqual([authority.machineKey.publicJwk]);
-    expect(bodies).toHaveLength(1);
-    expect(Object.keys(bodies[0] as object)).toEqual(["sealed"]);
-    expect(headers[0]!.get("dpop")).toBeNull();
-    const plain = JSON.parse(
-      fromUtf8(fromBase64Url((bodies[0] as { sealed: SealedBox }).sealed.ct)),
-    );
-    expect(plain).toEqual({
-      secret: expect.any(String),
+    const credential = await redeemPairing({
+      target: url,
+      key,
+      routes: [tunnelRoute],
+      fetch,
       label: "Pixel",
-      proof: expect.any(String),
-      htu: `${PUBLIC.httpUrl}/fleetlink/redeem`,
     });
-    expect(await verifyProof({ proof: plain.proof, method: "POST", url: plain.htu })).toMatchObject(
-      { ok: true, thumbprint: key.thumbprint },
-    );
+
+    expect(bodies).toHaveLength(1);
+    const body = JSON.parse(bodies[0]!) as { sealed: SealedBox };
+    expect(Object.keys(body)).toEqual(["sealed"]);
+    expect(body.sealed.epk).not.toEqual(authority.machineKey.publicJwk);
+    expect(headers[0]!.get("dpop")).toBeNull();
+    expect(bodies[0]).not.toContain(grant.secret);
+    expect(bodies[0]).not.toContain("Pixel");
+    expect(Object.keys(JSON.parse(answers[0]!) as object)).toEqual(["sealed"]);
+    expect(answers[0]).not.toContain(credential.accessToken);
     expect(credential).toMatchObject({
       machine: { thumbprint: authority.machineThumbprint },
       scopes: ["read", "send"],
@@ -291,6 +255,7 @@ describe("redeemPairing on an endpoint that needs the envelope", () => {
     });
     expect(await authority.checkSession(credential.sessionId)).toMatchObject({
       thumbprint: key.thumbprint,
+      label: "Pixel",
     });
   });
 
@@ -307,11 +272,28 @@ describe("redeemPairing on an endpoint that needs the envelope", () => {
             exposure: "public",
           })) as typeof globalThis.fetch;
     const error = await failure(
-      redeemWith(
-        { target: payload, key: await createKeyPair(), routes: [tunnelRoute], fetch },
-        fakeEnvelope().deps,
-      ),
+      redeemPairing({ target: payload, key: await createKeyPair(), routes: [tunnelRoute], fetch }),
     );
     expect(error.code).toBe("envelope_required");
+  });
+
+  it("refuses a sealed answer that does not open", async () => {
+    const { authority, fetch } = await publicMachine();
+    const { payload } = await link(authority, PUBLIC);
+    const tampering = (async (input: string | URL | Request, init?: RequestInit) => {
+      const response = await fetch(input, init);
+      if (init?.method !== "POST") return response;
+      const { sealed } = (await response.json()) as { sealed: SealedBox };
+      return Response.json({ sealed: { ...sealed, iv: toBase64Url(new Uint8Array(12)) } });
+    }) as typeof globalThis.fetch;
+    const error = await failure(
+      redeemPairing({
+        target: payload,
+        key: await createKeyPair(),
+        routes: [tunnelRoute],
+        fetch: tampering,
+      }),
+    );
+    expect(error.code).toBe("envelope_decrypt_failed");
   });
 });

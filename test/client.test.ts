@@ -2,12 +2,15 @@
 // global WebSocket, a fake pairing authority and a clock the tests advance by hand.
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { backoffDelay } from "../src/client/backoff.ts";
-import { createConnection } from "../src/client/connection.ts";
 import { sealedTransport } from "../src/client/transport.ts";
-import type { Channel, OpenChannelInput } from "../src/envelope/index.ts";
+import {
+  acceptChannel,
+  openChannel,
+  type Channel,
+  type EnvelopeOpenFrame,
+} from "../src/envelope/index.ts";
 import { createKeyPair } from "../src/identity/index.ts";
 import { loopbackRoute } from "../src/routes/loopback.ts";
-import { fromBase64Url, fromUtf8, toBase64Url, utf8 } from "../src/shared/encoding.ts";
 import type { FleetlinkError } from "../src/shared/errors.ts";
 import type { KeyPair } from "../src/shared/keys.ts";
 import type { Route, RouteEndpoint } from "../src/shared/route.ts";
@@ -631,161 +634,86 @@ class ScriptedSocket implements WebSocketLike {
   }
 }
 
-const jwk = { kty: "EC", crv: "P-256", x: "AAAA", y: "AAAA" } as const;
-const accept = { t: "env-accept", v: 1, epk: jwk, nonce: "AAAA", sig: "AAAA" } as const;
+const machineKey = await createKeyPair();
 
-/** Base64url JSON in place of ciphertext: enough to show which frames cross the seam. */
-function fakeChannel(): Channel {
-  let out = 0;
-  return {
-    sessionId: "s1",
-    peerThumbprint: "machine-thumbprint",
-    seal: async (frame) => ({ t: "sealed", n: out++, d: toBase64Url(utf8(JSON.stringify(frame))) }),
-    open: async (frame) => JSON.parse(fromUtf8(fromBase64Url(frame.d))) as StreamFrame,
-  };
-}
-const seal = (frame: StreamFrame, n: number): SealedFrame => ({
-  t: "sealed",
-  n,
-  d: toBase64Url(utf8(JSON.stringify(frame))),
-});
-const unseal = (frame: Frame) =>
-  frame.t === "sealed" ? (JSON.parse(fromUtf8(fromBase64Url(frame.d))) as StreamFrame) : frame;
+/** The machine's half of the real handshake for session `s1`, bound to `deviceKey`. */
+const acceptFor = (open: EnvelopeOpenFrame) =>
+  acceptChannel({
+    machineKey,
+    open,
+    authorize: async ({ thumbprint }) => {
+      if (thumbprint !== deviceKey!.thumbprint) throw new Error("not the paired device");
+    },
+  });
 
 describe("sealed transport", () => {
-  it("runs the handshake in the clear, then seals out and opens in", async () => {
+  it("runs the real handshake in the clear, then seals out and opens in", async () => {
+    deviceKey ??= await createKeyPair();
     const socket = new ScriptedSocket("wss://tunnel.example/fleetlink/ws");
     await Promise.resolve();
-    const inputs: OpenChannelInput[] = [];
+    let machineChannel: Channel | undefined;
     socket.onSend = (frame) => {
-      if (frame.t === "env-open") socket.receive(accept);
+      if (frame.t === "env-open")
+        void acceptFor(frame).then((accepted) => {
+          machineChannel = accepted.channel;
+          socket.receive(accepted.accept);
+        });
     };
     const transport = await sealedTransport(socket, {
-      key: {} as KeyPair,
-      machineJwk: jwk,
+      key: deviceKey,
+      machineJwk: machineKey.publicJwk,
       sessionId: "s1",
-      now: 5,
-      openChannel: async (input) => {
-        inputs.push(input);
-        expect(
-          await input.exchange({
-            t: "env-open",
-            v: 1,
-            sessionId: "s1",
-            client: jwk,
-            epk: jwk,
-            nonce: "AAAA",
-            iat: 1,
-            sig: "AAAA",
-          }),
-        ).toEqual(accept);
-        return fakeChannel();
-      },
+      now: Date.now(),
+      openChannel,
     });
-    expect(inputs[0]).toMatchObject({ sessionId: "s1", now: 5, machineJwk: jwk });
     const received: StreamFrame[] = [];
     transport.onFrame((frame) => received.push(frame));
-    socket.receive(seal({ t: "ping", ts: 1 }, 0));
+    socket.receive(await machineChannel!.seal({ t: "ping", ts: 1 }));
     transport.send({ t: "pong", ts: 1 });
     await until(() => received.length === 1 && socket.sent.length === 2, "the sealed frames");
     expect(received).toEqual([{ t: "ping", ts: 1 }]);
     expect(socket.sent.map((frame) => frame.t)).toEqual(["env-open", "sealed"]);
-    expect(unseal(socket.sent[1]!)).toEqual({ t: "pong", ts: 1 });
+    expect(await machineChannel!.open(socket.sent[1] as SealedFrame)).toEqual({ t: "pong", ts: 1 });
 
     socket.receive({ t: "ping", ts: 2 });
     expect(socket.readyState).toBe(3);
   });
 
-  it("connects over a route that needs the envelope without a ticket", async () => {
+  it("connects to a public listener with the real envelope and no ticket", async () => {
     deviceKey ??= await createKeyPair();
-    const clock = countingClock();
-    const scripted: ScriptedSocket[] = [];
-    const Socket = function (url: string) {
-      const socket = new ScriptedSocket(url);
-      scripted.push(socket);
-      let n = 0;
-      socket.onSend = (frame) => {
-        if (frame.t === "env-open") {
-          socket.receive(accept);
-          socket.receive(
-            seal(
-              {
-                t: "hello",
-                v: 1,
-                epoch: "e1",
-                sessionId: "s1",
-                scopes: ["read"],
-                machine: "machine-thumbprint",
-                heartbeatMs: 15_000,
-              },
-              n++,
-            ),
-          );
-        }
-        const inner = unseal(frame);
-        if (inner.t === "req")
-          socket.receive(
-            seal(
-              { t: "res", id: inner.id, ok: true, result: inner.params, trace: inner.trace },
-              n++,
-            ),
-          );
-      };
-      return socket;
-    } as unknown as WebSocketConstructor;
-    const endpoint: RouteEndpoint = {
-      route: "tunnel",
-      httpUrl: "https://tunnel.example",
-      wsUrl: "wss://tunnel.example/fleetlink/ws",
-      needsEnvelope: true,
-    };
-    const route: Route = {
-      id: "tunnel",
-      needsEnvelope: true,
-      probe: async () => ({
-        ok: true,
-        latencyMs: 1,
-        descriptor: {
-          v: 1,
-          machineJwk: jwk,
-          machineThumbprint: "machine-thumbprint",
-          exposure: "public",
-        },
-      }),
-    };
-    const connection = createConnection(
-      {
-        credential: credentialFor([endpoint], clock),
-        key: deviceKey,
-        routes: [route],
-        clock,
-        WebSocket: Socket,
-        wakeups: () => () => {},
-        fetch: () => Promise.reject(new Error("no HTTP on this route")),
+    const machine = await startMachine({ listeners: 0 });
+    Object.assign(machine.pairing, {
+      machineKey,
+      machineThumbprint: machineKey.thumbprint,
+      verifySession: ({ sessionId, thumbprint }: { sessionId: string; thumbprint: string }) =>
+        thumbprint === deviceKey!.thumbprint
+          ? machine.pairing.checkSession(sessionId)
+          : Promise.reject(new Error("not the paired device")),
+    });
+    const listener = await machine.endpoint.listen({ exposure: "public" });
+    const endpoint: RouteEndpoint = { ...endpointFor(listener, "tunnel"), needsEnvelope: true };
+    const sockets = recordingSockets();
+    const fetches: string[] = [];
+    const credential = credentialFor([endpoint], fakeClock(Date.now()));
+    const connection = connect({
+      credential: {
+        ...credential,
+        machine: { thumbprint: machineKey.thumbprint, jwk: machineKey.publicJwk },
       },
-      {
-        openChannel: async (input) => (
-          await input.exchange({
-            t: "env-open",
-            v: 1,
-            sessionId: "s1",
-            client: jwk,
-            epk: jwk,
-            nonce: "AAAA",
-            iat: 1,
-            sig: "AAAA",
-          }),
-          fakeChannel()
-        ),
+      key: deviceKey,
+      routes: [routeNamed("tunnel")],
+      WebSocket: sockets.Socket,
+      wakeups: () => () => {},
+      fetch: (input, init) => {
+        fetches.push(input instanceof Request ? input.url : input.toString());
+        return fetch(input, init);
       },
-    );
+    });
     connections.push(connection);
     expect(await connection.request("echo", "sealed")).toBe("sealed");
-    expect(scripted).toHaveLength(1);
-    expect(scripted[0]!.url).toBe("wss://tunnel.example/fleetlink/ws");
-    expect(scripted[0]!.sent.map((frame) => frame.t)).toEqual(["env-open", "sealed"]);
+    expect(machine.calls.get("echo")).toBe(1);
+    expect(fetches.every((url) => url.endsWith("/.well-known/fleetlink"))).toBe(true);
+    expect(sockets.sockets).toHaveLength(1);
     connection.close();
-    expect(scripted[0]!.readyState).toBe(3);
-    expect(clock.pending()).toBe(0);
   });
 });
