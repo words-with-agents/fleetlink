@@ -96,7 +96,10 @@ export interface TunnelStore {
   reserve(
     input: TunnelKey & { readonly hostname: string; readonly tunnelName: string },
   ): Promise<TunnelAllocation>;
-  /** Allocations this owner holds, for `maxPerOwner`. */
+  /**
+   * Allocations this owner holds that are not released, for `maxPerOwner`. A released one has
+   * `readyAt` set and `tunnelId` cleared.
+   */
   countByOwner(owner: string): Promise<number>;
   recordTunnel(input: TunnelKey & { readonly tunnelId: string }): Promise<void>;
   recordDns(input: TunnelKey & { readonly dnsRecordId: string }): Promise<void>;
