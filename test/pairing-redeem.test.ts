@@ -36,7 +36,9 @@ const unusedSealTo: RedeemDeps = {
 
 async function machine(endpoints: readonly RouteEndpoint[] = [PRIVATE, PUBLIC]) {
   const authority = await createPairingAuthority({ machineKey: await createKeyPair() });
+  const machineTrace = memoryRecorder();
   const endpoint = createMachineEndpoint({
+    trace: machineTrace,
     endpoints,
     pairing: authority,
     log: createEventLog(),
@@ -50,7 +52,7 @@ async function machine(endpoints: readonly RouteEndpoint[] = [PRIVATE, PUBLIC]) 
     requests.push(request.clone());
     return endpoint.fetch(request);
   }) as typeof globalThis.fetch;
-  return { authority, fetch, requests };
+  return { authority, fetch, requests, machineTrace };
 }
 
 async function link(authority: PairingAuthority, endpoint: RouteEndpoint = PRIVATE) {
@@ -77,7 +79,7 @@ async function failure(promise: Promise<unknown>): Promise<FleetlinkError> {
 
 describe("redeemPairing on a private endpoint", () => {
   it("checks the machine and redeems with a DPoP proof for a credential bound to the key", async () => {
-    const { authority, fetch, requests } = await machine();
+    const { authority, fetch, requests, machineTrace } = await machine();
     const key = await createKeyPair();
     const recorder = memoryRecorder();
     const { url } = await link(authority);
@@ -113,9 +115,19 @@ describe("redeemPairing on a private endpoint", () => {
     const [pair] = recorder.spans.filter((span) => span.name === "client.pair");
     expect(pair).toMatchObject({ hop: "client", code: "ok", parentId: null });
     expect(pair!.attributes).toEqual({ session: credential.sessionId });
-    const probe = recorder.spans.find((span) => span.name === "route.probe");
-    expect(probe).toMatchObject({ traceId: pair!.traceId, parentId: pair!.spanId });
-    expect(redeem.headers.get("traceparent")).toBe(`00-${pair!.traceId}-${pair!.spanId}-01`);
+    const client = (name: string) => recorder.spans.find((span) => span.name === name)!;
+    for (const name of ["route.probe", "client.identity", "client.redeem"])
+      expect(client(name), name).toMatchObject({ traceId: pair!.traceId, parentId: pair!.spanId });
+    expect(redeem.headers.get("traceparent")).toBe(
+      `00-${pair!.traceId}-${client("client.redeem").spanId}-01`,
+    );
+    // The machine continues the trace: one span under each request the device made.
+    const machineSpans = machineTrace.byTrace(pair!.traceId);
+    expect(machineSpans.map((span) => [span.name, span.parentId])).toEqual([
+      ["machine.descriptor", client("route.probe").spanId],
+      ["machine.descriptor", client("client.identity").spanId],
+      ["machine.redeem", client("client.redeem").spanId],
+    ]);
   });
 
   it("takes a parsed payload as well as a link", async () => {
@@ -165,13 +177,25 @@ describe("redeemPairing on a private endpoint", () => {
         exposure: "private",
       });
     }) as typeof globalThis.fetch;
+    const recorder = memoryRecorder();
     const error = await failure(
       redeemWith(
-        { target: payload, key: await createKeyPair(), routes: [loopbackRoute()], fetch },
+        {
+          target: payload,
+          key: await createKeyPair(),
+          routes: [loopbackRoute()],
+          fetch,
+          trace: recorder,
+        },
         unusedSealTo,
       ),
     );
     expect(error.code).toBe("machine_mismatch");
+    expect(recorder.spans.map((span) => [span.name, span.code])).toEqual([
+      ["route.probe", "ok"],
+      ["client.identity", "machine_mismatch"],
+      ["client.pair", "machine_mismatch"],
+    ]);
     expect(posts).toEqual([]);
   });
 

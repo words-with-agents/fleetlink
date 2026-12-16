@@ -2,7 +2,8 @@
 // Copyright (c) 2026 T3 Tools Inc. MIT License; see NOTICE.
 import type { ErrorCode } from "../shared/errors.ts";
 import type { ProbeOptions, ProbeResult, RouteEndpoint } from "../shared/route.ts";
-import { PATHS, PROTOCOL_VERSION, type MachineDescriptor } from "../shared/wire.ts";
+import { HEADERS, PATHS, PROTOCOL_VERSION, type MachineDescriptor } from "../shared/wire.ts";
+import { formatTraceparent } from "../trace/index.ts";
 
 const DEFAULT_PROBE_TIMEOUT_MS = 2500;
 
@@ -37,7 +38,10 @@ export async function probeEndpoint(
   const started = performance.now();
   try {
     const response = await doFetch(new URL(PATHS.descriptor, endpoint.httpUrl), {
-      headers: { accept: "application/json" },
+      headers: {
+        accept: "application/json",
+        ...(options.trace ? { [HEADERS.traceparent]: formatTraceparent(options.trace) } : {}),
+      },
       signal,
     });
     if (!response.ok) return fail("probe_failed", `descriptor answered ${response.status}`);

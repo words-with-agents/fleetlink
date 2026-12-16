@@ -65,6 +65,7 @@ export async function resolveRoute(
       machineThumbprint: options.machineThumbprint,
       timeoutMs: options.timeoutMs,
       fetch: options.fetch,
+      trace: span.context,
     });
     span.end(result.ok ? "ok" : result.code);
     return { route, endpoint, result };
