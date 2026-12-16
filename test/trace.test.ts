@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import type { Clock } from "../src/shared/clock.ts";
+import { systemClock, type Clock } from "../src/shared/clock.ts";
 import {
   childSpan,
   createSpanRecorder,
@@ -202,6 +202,28 @@ describe("startSpan", () => {
     expect(active.context.sampled).toBe(false);
     active.end();
     expect(recorder.byTrace(parent.traceId)).toEqual([]);
+  });
+
+  it("orders sibling spans started in the same millisecond by their start", () => {
+    const parent = newTrace();
+    const before = Date.now();
+    const started = Array.from({ length: 20 }, (_, n) =>
+      startSpan(undefined, { parent, hop: "client", name: `s${n}` }),
+    );
+    const ended = started.map((active) => active.end());
+    const after = Date.now();
+    const starts = ended.map((span) => span.startMs);
+    expect(starts).toEqual(starts.toSorted((a, b) => a - b));
+    expect(new Set(starts).size).toBe(starts.length);
+    expect(starts.some((start) => !Number.isInteger(start))).toBe(true);
+    for (const span of ended) {
+      expect(span.endMs).toBeGreaterThanOrEqual(span.startMs);
+      // Anchored to the wall clock; the monotonic source may drift from it by a little.
+      expect(span.startMs).toBeGreaterThan(before - 50);
+      expect(span.endMs).toBeLessThan(after + 50);
+    }
+    const viaSystemClock = startSpan(undefined, { hop: "client", name: "s", clock: systemClock });
+    expect(Number.isInteger(viaSystemClock.end().startMs)).toBe(false);
   });
 
   it("does not throw into the caller when the recorder or the clock throws", () => {

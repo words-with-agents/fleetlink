@@ -31,6 +31,7 @@ export interface Span {
   readonly hop: Hop;
   /** Dotted and stable, e.g. `client.request`, `machine.ticket`, `handler.send`. */
   readonly name: string;
+  /** Epoch milliseconds with a sub-millisecond fraction, so siblings sort by start. */
   readonly startMs: number;
   readonly endMs: number;
   readonly code: SpanCode;
