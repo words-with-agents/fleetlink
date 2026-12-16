@@ -48,6 +48,9 @@ jobs:
       # Includes test/package.test.ts: the packed package names no program built on it, and every export loads.
       - name: Test
         run: pnpm test
+      # A real endpoint and client over loopback: cuts, a restart, replays, a hang, a trace, CORS, revocation.
+      - name: End to end over loopback
+        run: pnpm e2e --route=loopback
       # The suite also runs on Node 22.20, the oldest Node the package supports.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:

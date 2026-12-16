@@ -91,5 +91,6 @@ export {
   type SealedBox,
   type SealedRedeemPlaintext,
   TICKET_QUERY_PARAM,
+  TRACEPARENT_QUERY_PARAM,
   type TicketResponse,
 } from "./shared/wire.ts";

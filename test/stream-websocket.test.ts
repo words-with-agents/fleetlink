@@ -6,7 +6,14 @@ import {
   createMachineEndpoint,
   type MachineEndpoint,
 } from "../src/stream/index.ts";
-import { fakePairing, RawClient, upgradeLines, type FakePairing } from "./stream-helpers.ts";
+import {
+  CLIENT_TRACE,
+  CLIENT_TRACE_ID,
+  fakePairing,
+  RawClient,
+  upgradeLines,
+  type FakePairing,
+} from "./stream-helpers.ts";
 
 const endpoints: MachineEndpoint[] = [];
 afterEach(async () => {
@@ -59,6 +66,17 @@ describe("websocket server", () => {
     expect(expected).toBe("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
     expect(head).toContain(`Sec-WebSocket-Accept: ${expected}`);
     expect(head).toMatch(/x-fleetlink-trace-id: [0-9a-f]{32}/);
+  });
+
+  it("takes the connect span's parent from a traceparent query, and from the header when both", async () => {
+    const { port, pairing } = await start();
+    const query = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+    const header = `traceparent: ${CLIENT_TRACE}`;
+    const path = () => `/fleetlink/ws?ticket=${pairing.ticketFor("s1")}&traceparent=${query}`;
+    const fromQuery = await (await RawClient.open(port)).handshake(upgradeLines(port, path()));
+    expect(fromQuery.head).toContain("x-fleetlink-trace-id: 0af7651916cd43dd8448eb211c80319c");
+    const both = await (await RawClient.open(port)).handshake(upgradeLines(port, path(), [header]));
+    expect(both.head).toContain(`x-fleetlink-trace-id: ${CLIENT_TRACE_ID}`);
   });
 
   it("refuses a bad handshake, another version and a disallowed origin over plain HTTP", async () => {

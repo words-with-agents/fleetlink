@@ -20,7 +20,7 @@ Shared types live in `src/shared/` and every entry imports them from there; `src
 ## Rules
 
 - Zero runtime dependencies. Crypto is WebCrypto, the WebSocket server is the library's own, and `test/package.test.ts` fails on any `dependencies` field.
-- The library and browser entries run on Node 22.20+ and in browsers; only `src/stream/` (the listener), `src/routes/` (Tailscale) and `src/tunnels/` may import `node:` modules, and only behind functions a browser never calls.
+- The library and browser entries run on Node 22.20+ and in browsers; only `src/stream/` (the listener), `src/routes/` (Tailscale), `src/pairing/file-store.ts` (the file store and machine key) and `src/tunnels/` may import `node:` modules, and only behind functions a browser never calls. `test/package.test.ts` fails when a browser entry imports one statically.
 - It names no program built on it. `test/package.test.ts` packs the package and fails when a packed file names one.
 - Errors are `FleetlinkError` with a code from `src/shared/errors.ts`. Codes cross the wire: adding one is fine, renaming or removing one is breaking.
 - Code derived from T3 Code keeps the header `NOTICE` describes.

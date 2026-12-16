@@ -8,6 +8,7 @@ export type {
   ConnectionStatus,
   ConnectOptions,
   RequestOptions,
+  StreamCursor,
   StreamMessage,
   SubscribeOptions,
   WakeupSource,

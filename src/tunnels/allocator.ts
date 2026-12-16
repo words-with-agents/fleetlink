@@ -78,7 +78,8 @@ export interface TunnelAllocator {
   /**
    * Deletes the tunnel, keeps the hostname and DNS record for the next provision. True when no
    * connector token for the key works any more, including when no tunnel was recorded; false when
-   * a provision raced it and its tunnel stays live. Rejects with `tunnel_deprovision_failed`.
+   * a provision raced it and its own tunnel stays live. A failed delete keeps the tunnel id so the
+   * next call retries it. Rejects with `tunnel_deprovision_failed`.
    */
   release(input: TeardownInput): Promise<boolean>;
   /**
@@ -480,14 +481,14 @@ export function createTunnelAllocator(options: TunnelAllocatorOptions): TunnelAl
     const allocation = await step(failed, "load-allocation", () => store.get(key));
     const tunnelId = allocation?.tunnelId ?? null;
     if (allocation === null || tunnelId === null) return true;
-    // A provision that raced this release rewrote the generation: its tunnel may back a fresh
-    // connector, so it stays.
-    const claimed = await step(failed, "claim-release", () =>
+    // The record is cleared only after Cloudflare confirms the delete, so a failed delete leaves the
+    // tunnel id for the next call to retry instead of a live tunnel nothing remembers.
+    await teardownStep("delete-tunnel", () => ignoreNotFound(deleteTunnel(parent, tunnelId)));
+    // A provision that raced this release rewrote the generation and recorded its own tunnel, which
+    // stays.
+    return step(failed, "claim-release", () =>
       store.claimRelease({ ...key, tunnelId, generation: allocation.generation }),
     );
-    if (!claimed) return false;
-    await teardownStep("delete-tunnel", () => ignoreNotFound(deleteTunnel(parent, tunnelId)));
-    return true;
   }
 
   async function deprovisionNow(key: TunnelKey, parent: TraceContext): Promise<boolean> {

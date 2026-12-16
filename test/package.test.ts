@@ -63,6 +63,27 @@ it("loads every export by self-reference", () => {
   execFileSync("node", ["--input-type=module", "-e", code], { cwd: root, stdio: "pipe" });
 });
 
+it("loads no node: module from a browser entry until a Node-only function runs", () => {
+  // Every entry but tunnels runs in browsers. Node-only code there (listen, the file store,
+  // tailscale) reaches `node:*` through `import()` inside a function, which this walk skips.
+  const exports = pkg.exports as Record<string, { default: string } | string>;
+  const pulled: string[] = [];
+  const seen = new Set<string>();
+  const walk = (file: string) => {
+    if (seen.has(file)) return;
+    seen.add(file);
+    const code = readFileSync(file, "utf8");
+    for (const [, specifier] of code.matchAll(/^(?:import|export)\b[^"';]*?["']([^"']+)["']/gm)) {
+      if (specifier!.startsWith(".")) walk(join(file, "..", specifier!));
+      else pulled.push(`${relative(root, file)}: ${specifier}`);
+    }
+  };
+  for (const [key, target] of Object.entries(exports))
+    if (typeof target === "object" && key !== "./tunnels") walk(join(root, target.default));
+  expect(seen.size).toBeGreaterThan(8);
+  expect(pulled).toEqual([]);
+});
+
 it("resolves the types of every export", () => {
   // The probe sits inside the package so `fleetlink/<sub>` resolves through its own exports.
   const dir = mkdtempSync(join(root, ".dist-test-"));

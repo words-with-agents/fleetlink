@@ -5,9 +5,16 @@ import type { Duplex } from "node:stream";
 import { systemClock } from "../shared/clock.ts";
 import { FleetlinkError } from "../shared/errors.ts";
 import { BUILT_IN_METHODS, CLOSE_CODES } from "../shared/frames.ts";
-import { isLoopbackHost } from "../shared/route.ts";
+import { isLoopbackHost, type RouteEndpoint } from "../shared/route.ts";
 import type { WebSocketLike } from "../shared/socket.ts";
-import { DEFAULTS, HEADERS, PATHS, TICKET_QUERY_PARAM, type Exposure } from "../shared/wire.ts";
+import {
+  DEFAULTS,
+  HEADERS,
+  PATHS,
+  TICKET_QUERY_PARAM,
+  TRACEPARENT_QUERY_PARAM,
+  type Exposure,
+} from "../shared/wire.ts";
 import { openConnection, type Connection, type ConnectionDeps } from "./connection.ts";
 import { createHttpHandler } from "./http.ts";
 import { parseTraceparent, startSpan } from "../trace/index.ts";
@@ -33,6 +40,7 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
   const connections = new Set<Connection>();
   const listeners = new Set<MachineListener>();
   const nonces = new Map<string, number>();
+  let endpoints: readonly RouteEndpoint[] = [...(options.endpoints ?? [])];
   const nonceWindowMs = (DEFAULTS.proofMaxAgeSeconds + DEFAULTS.proofClockSkewSeconds) * 1000;
 
   const deps: ConnectionDeps = {
@@ -44,6 +52,7 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
     recorder,
     clock,
     heartbeatMs: options.heartbeatMs ?? DEFAULTS.heartbeatMs,
+    endpoints: () => endpoints,
     freshNonce({ thumbprint, nonce }) {
       const now = clock.now();
       for (const [key, expiresAt] of nonces) if (expiresAt <= now) nonces.delete(key);
@@ -59,7 +68,10 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
     recorder,
     clock,
     allowedOrigins,
-    publishedOrigins: options.publishedOrigins,
+    knownOrigins: () => [
+      ...[...listeners].map((listener) => listener.url),
+      ...endpoints.map((endpoint) => endpoint.httpUrl),
+    ],
     redeemLimit: options.redeemLimit ?? DEFAULTS.redeemLimit,
   });
 
@@ -96,10 +108,10 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
     owned?.add(connection);
   };
 
-  const connectSpanFor = (traceparent: string | null | undefined, exposure: Exposure) =>
+  const connectSpanFor = (header: string | null | undefined, url: URL, exposure: Exposure) =>
     startSpan(recorder, {
       clock,
-      parent: parseTraceparent(traceparent),
+      parent: parseTraceparent(header ?? url.searchParams.get(TRACEPARENT_QUERY_PARAM)),
       hop: "machine",
       name: "machine.connect",
       attributes: { exposure },
@@ -118,7 +130,11 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
       return;
     }
     const traceparent = request.headers[HEADERS.traceparent];
-    const span = connectSpanFor(typeof traceparent === "string" ? traceparent : null, exposure);
+    const span = connectSpanFor(
+      typeof traceparent === "string" ? traceparent : null,
+      url,
+      exposure,
+    );
     const traceHeader = { [HEADERS.traceId]: span.context.traceId };
     const refuse = (status: number, code: "invalid_request" | "origin_not_allowed") => {
       span.end(code);
@@ -147,13 +163,14 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
 
   const acceptSocket = (socket: WebSocketLike, request: Request, serveOptions?: ServeOptions) => {
     const exposure = serveOptions?.exposure ?? "private";
-    const span = connectSpanFor(request.headers.get(HEADERS.traceparent), exposure);
+    const url = new URL(request.url);
+    const span = connectSpanFor(request.headers.get(HEADERS.traceparent), url, exposure);
     if (!originAllowed(request.headers.get("origin"))) {
       span.end("origin_not_allowed");
       socket.close(CLOSE_CODES.unauthorized, "origin_not_allowed");
       return;
     }
-    serve(socket, new URL(request.url), exposure, span);
+    serve(socket, url, exposure, span);
   };
 
   const listen = async (listenOptions: ListenOptions = {}): Promise<MachineListener> => {
@@ -195,6 +212,10 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
       upgrade(request, socket, head, serveOptions?.exposure ?? "private"),
     acceptSocket,
     listen,
+    setEndpoints(list) {
+      endpoints = [...list];
+      for (const connection of connections) connection.announce(endpoints);
+    },
     async close() {
       stopRevocations();
       for (const connection of connections)

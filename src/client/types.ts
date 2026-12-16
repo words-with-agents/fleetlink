@@ -85,6 +85,8 @@ export type StreamMessage =
       readonly seq: number;
       readonly data: unknown;
       readonly at: number;
+      /** The span that appended it, e.g. the handler of the request that caused it. */
+      readonly trace?: TraceContext;
     }
   | {
       readonly kind: "gap";
@@ -102,6 +104,17 @@ export type StreamMessage =
 export interface SubscribeOptions {
   /** Resume after this seq instead of starting from a snapshot. Used by a topic's first listener. */
   readonly from?: number;
+  /**
+   * The epoch `from` was delivered under, from `Connection.cursor`. A non-zero `from` without the
+   * machine's current epoch gets a `gap` and a fresh snapshot, never a silent skip or repeat.
+   */
+  readonly epoch?: string;
+}
+
+/** Where a topic's stream stands: the last seq delivered and the machine epoch it came from. */
+export interface StreamCursor {
+  readonly seq: number;
+  readonly epoch: string;
 }
 
 export interface RequestOptions {
@@ -116,6 +129,8 @@ export interface Connection {
   readonly state: ConnectionState;
   readonly route: RouteEndpoint | null;
   readonly status: ConnectionStatus;
+  /** What the next attempt probes: the endpoints the machine announced, then the ones it had before. */
+  readonly endpoints: readonly RouteEndpoint[];
   /**
    * Subscribes now, or on the next `open`. Returns the unsubscribe. Listeners of one topic share
    * one machine subscription; a listener that joins a live topic gets the messages after it joined.
@@ -130,7 +145,14 @@ export interface Connection {
    * a `FleetlinkError` that carries the trace id: the machine's code, `timeout`, or `connection_closed`.
    */
   request<T = unknown>(method: string, params?: unknown, options?: RequestOptions): Promise<T>;
+  /** The topic's cursor, to persist and pass back to `subscribe` after a page load; null before a snapshot. */
+  cursor(topic: string): StreamCursor | null;
   onState(listener: (status: ConnectionStatus) => void): () => void;
+  /**
+   * Called when the machine announces endpoints that change `endpoints`. Persist them with the
+   * credential, so the next page load still finds a machine whose route was renamed.
+   */
+  onEndpoints(listener: (endpoints: readonly RouteEndpoint[]) => void): () => void;
   /** Closes the socket and stops reconnecting. Pending requests reject with `connection_closed`. */
   close(): void;
 }

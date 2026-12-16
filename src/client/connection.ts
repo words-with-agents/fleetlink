@@ -16,11 +16,18 @@ import {
 import type { RouteEndpoint } from "../shared/route.ts";
 import type { WebSocketConstructor, WebSocketLike } from "../shared/socket.ts";
 import type { ActiveSpan, TraceContext } from "../shared/trace.ts";
-import { DEFAULTS, HEADERS, PATHS, TICKET_QUERY_PARAM, type ErrorBody } from "../shared/wire.ts";
+import {
+  DEFAULTS,
+  HEADERS,
+  PATHS,
+  TICKET_QUERY_PARAM,
+  TRACEPARENT_QUERY_PARAM,
+  type ErrorBody,
+} from "../shared/wire.ts";
 import { openChannel, type Channel, type OpenChannelInput } from "../envelope/index.ts";
 import { createProof } from "../identity/index.ts";
 import { resolveRoute } from "../routes/resolve.ts";
-import { formatTraceparent, startSpan } from "../trace/index.ts";
+import { formatTraceparent, parseTraceparent, startSpan } from "../trace/index.ts";
 import { backoffDelay, browserWakeups } from "./backoff.ts";
 import { plainTransport, sealedTransport, type Transport } from "./transport.ts";
 import type {
@@ -28,7 +35,9 @@ import type {
   ConnectionStatus,
   ConnectOptions,
   RequestOptions,
+  StreamCursor,
   StreamMessage,
+  SubscribeOptions,
 } from "./types.ts";
 
 /** T3 Code's `CONNECTION_ESTABLISHMENT_TIMEOUT`: route, ticket, socket and `hello` together. */
@@ -131,7 +140,7 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
   const Socket = options.WebSocket ?? (globalThis.WebSocket as WebSocketConstructor);
   const random = options.random ?? Math.random;
   const recorder = options.trace;
-  const endpoints = options.endpoints ?? credential.endpoints;
+  let endpoints = options.endpoints ?? credential.endpoints;
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULTS.requestTimeoutMs;
 
   let status: ConnectionStatus = {
@@ -142,6 +151,7 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
     error: null,
   };
   const stateListeners = new Set<(status: ConnectionStatus) => void>();
+  const endpointListeners = new Set<(endpoints: readonly RouteEndpoint[]) => void>();
   const subscriptions = new Map<string, Subscription>();
   const waiting = new Set<Outgoing>();
   let live: Live | null = null;
@@ -175,6 +185,24 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
     for (const listener of subscription.listeners) {
       try {
         listener(message);
+      } catch (error) {
+        report(error);
+      }
+    }
+  };
+
+  const learn = (announced: readonly RouteEndpoint[]) => {
+    const same = (a: RouteEndpoint, b: RouteEndpoint) =>
+      a.route === b.route && a.httpUrl === b.httpUrl && a.wsUrl === b.wsUrl;
+    const merged = [
+      ...announced,
+      ...endpoints.filter((old) => !announced.some((e) => same(e, old))),
+    ];
+    if (JSON.stringify(merged) === JSON.stringify(endpoints)) return;
+    endpoints = merged;
+    for (const listener of endpointListeners) {
+      try {
+        listener(merged);
       } catch (error) {
         report(error);
       }
@@ -307,7 +335,7 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
   const subscribe = (
     topic: string,
     listener: (message: StreamMessage) => void,
-    subscribeOptions: { from?: number } = {},
+    subscribeOptions: SubscribeOptions = {},
   ) => {
     let subscription = subscriptions.get(topic);
     if (!subscription) {
@@ -315,7 +343,7 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
         topic,
         listeners: new Set(),
         cursor: subscribeOptions.from ?? null,
-        epoch: undefined,
+        epoch: subscribeOptions.epoch,
         liveOn: null,
         subscribing: Promise.resolve(),
       };
@@ -357,17 +385,20 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
           seq: frame.seq,
           data: frame.data,
         });
-      case "event":
+      case "event": {
         if (subscription.cursor !== null && frame.seq <= subscription.cursor) return;
         subscription.cursor = frame.seq;
         subscription.epoch = session.epoch;
+        const trace = parseTraceparent(frame.trace);
         return emit(subscription, {
           kind: "event",
           topic: frame.topic,
           seq: frame.seq,
           data: frame.data,
           at: frame.at,
+          ...(trace ? { trace } : {}),
         });
+      }
       case "gap":
         // State lost: the snapshot that follows sets the cursor again.
         subscription.cursor = null;
@@ -393,6 +424,8 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
         return session.transport.send({ t: "pong", ts: frame.ts });
       case "pong":
         return;
+      case "endpoints":
+        return learn(frame.endpoints);
       case "res": {
         const outgoing = session.pending.get(frame.id);
         if (!outgoing) return;
@@ -591,12 +624,14 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
       status = { ...status, route: endpoint };
       connectSpan.annotate({ route: endpoint.route });
 
-      const url = endpoint.needsEnvelope
-        ? endpoint.wsUrl
-        : `${endpoint.wsUrl}?${TICKET_QUERY_PARAM}=${encodeURIComponent(
-            await guard(fetchTicket(endpoint, connectSpan, abort.signal)),
-          )}`;
-      const opened = new Socket(url);
+      const url = new URL(endpoint.wsUrl);
+      if (!endpoint.needsEnvelope)
+        url.searchParams.set(
+          TICKET_QUERY_PARAM,
+          await guard(fetchTicket(endpoint, connectSpan, abort.signal)),
+        );
+      url.searchParams.set(TRACEPARENT_QUERY_PARAM, formatTraceparent(connectSpan.context));
+      const opened = new Socket(url.toString());
       socket = opened;
       const plain = endpoint.needsEnvelope ? null : plainTransport(opened);
       let onClose = (code: number, reason: string) => abort.abort(closeError(code, reason));
@@ -634,6 +669,7 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
       abort.signal.throwIfAborted();
       clock.clearTimeout(attemptTimer);
       connectSpan.end("ok");
+      if (hello.endpoints) learn(hello.endpoints);
       const session = goLive(opened, transport, endpoint, hello);
       onClose = (code, reason) => drop(session, closeError(code, reason));
     } catch (error) {
@@ -689,6 +725,7 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
     subscriptions.clear();
     setStatus({ state: "closed", retryAt: null });
     stateListeners.clear();
+    endpointListeners.clear();
   };
 
   void run();
@@ -703,11 +740,24 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
     get status() {
       return status;
     },
+    get endpoints() {
+      return endpoints;
+    },
     subscribe,
     request,
+    cursor(topic): StreamCursor | null {
+      const subscription = subscriptions.get(topic);
+      if (!subscription || subscription.cursor === null || subscription.epoch === undefined)
+        return null;
+      return { seq: subscription.cursor, epoch: subscription.epoch };
+    },
     onState(listener) {
       stateListeners.add(listener);
       return () => stateListeners.delete(listener);
+    },
+    onEndpoints(listener) {
+      endpointListeners.add(listener);
+      return () => endpointListeners.delete(listener);
     },
     close,
   };

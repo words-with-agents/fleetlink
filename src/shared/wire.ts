@@ -21,6 +21,12 @@ export const PATHS = {
 /** Query parameter that carries a WebSocket ticket on the upgrade URL. */
 export const TICKET_QUERY_PARAM = "ticket";
 
+/**
+ * Query parameter that carries the device's `traceparent` on the upgrade URL, since neither browsers
+ * nor Node's `WebSocket` can set headers on an upgrade. A `traceparent` header, when present, wins.
+ */
+export const TRACEPARENT_QUERY_PARAM = "traceparent";
+
 /** Key, after the `#` of a pairing link, of the base64url JSON `PairingLinkPayload`. */
 export const PAIRING_LINK_PARAM = "fleetlink";
 

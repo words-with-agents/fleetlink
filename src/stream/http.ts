@@ -32,7 +32,8 @@ export interface HttpDeps {
   readonly recorder: SpanRecorder | undefined;
   readonly clock: Clock;
   readonly allowedOrigins: ReadonlySet<string>;
-  readonly publishedOrigins: (() => readonly string[]) | undefined;
+  /** The listeners' own origins and the published endpoints' `httpUrl`s: what a DPoP `htu` may name. */
+  readonly knownOrigins: () => readonly string[];
   readonly redeemLimit: { readonly max: number; readonly windowMs: number };
 }
 
@@ -103,7 +104,18 @@ const isSealedBody = (value: unknown): value is SealedBody =>
 export function createHttpHandler(deps: HttpDeps) {
   const { pairing } = deps;
   const allowRedeem = createRateLimiter(deps.clock, deps.redeemLimit);
-  const acceptedOrigins = () => deps.publishedOrigins?.();
+  // `htu` is checked against the machine's own origins, never against `Host` or a sealed body's
+  // claim, so a proof made for another server cannot be replayed here.
+  const bound = (path: string) => {
+    const acceptedOrigins = deps.knownOrigins();
+    const [first] = acceptedOrigins;
+    if (first === undefined)
+      throw new FleetlinkError(
+        "url_mismatch",
+        "The machine knows no origin to check the proof for.",
+      );
+    return { url: new URL(path, first).toString(), acceptedOrigins };
+  };
 
   const redeem = async (
     request: Request,
@@ -139,8 +151,7 @@ export function createHttpHandler(deps: HttpDeps) {
         secret: plain.secret,
         proof: plain.proof,
         method: "POST",
-        url: plain.htu,
-        acceptedOrigins: acceptedOrigins(),
+        ...bound(PATHS.redeem),
         ...(plain.label === undefined ? {} : { label: plain.label }),
         trace,
       });
@@ -158,8 +169,7 @@ export function createHttpHandler(deps: HttpDeps) {
       secret: body.secret,
       proof: request.headers.get(HEADERS.dpop) ?? "",
       method: request.method,
-      url: request.url,
-      acceptedOrigins: acceptedOrigins(),
+      ...bound(new URL(request.url).pathname),
       ...(body.label === undefined ? {} : { label: body.label }),
       trace,
     });
@@ -223,10 +233,11 @@ export function createHttpHandler(deps: HttpDeps) {
           body = await redeem(request, exposure, span.context);
           break;
         case "ticket": {
-          const session = await pairing.authenticate(request, {
-            acceptedOrigins: acceptedOrigins(),
-            trace: span.context,
-          });
+          const { url, acceptedOrigins } = bound(path);
+          const session = await pairing.authenticate(
+            new Request(url, { method: request.method, headers: request.headers }),
+            { acceptedOrigins, trace: span.context },
+          );
           body = (await pairing.issueTicket(session)) satisfies TicketResponse;
           break;
         }

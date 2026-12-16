@@ -62,7 +62,7 @@ Paths resolve against `httpUrl`. Bodies are JSON. Every non-2xx answer is `Error
 | `POST /fleetlink/redeem`     | private  | `dpop: <proof>`                         | `RedeemRequest { secret, label? }`                 | `RedeemResponse`                      |
 | `POST /fleetlink/redeem`     | public   | proof inside the box                    | `SealedBody { sealed }` of `SealedRedeemPlaintext` | `SealedBody`, sealed `RedeemResponse` |
 | `POST /fleetlink/ticket`     | private  | `authorization: DPoP <token>`, `dpop`   | none                                               | `TicketResponse`                      |
-| `GET /fleetlink/ws`          | both     | `?ticket=` (private), envelope (public) | upgrade                                            | 101                                   |
+| `GET /fleetlink/ws`          | both     | `?ticket=` (private), envelope (public) | upgrade, `?traceparent=`                           | 101                                   |
 | `OPTIONS *`                  | both     | none                                    | CORS preflight                                     | 204                                   |
 
 Bodies:
@@ -79,23 +79,25 @@ Redeem is rate-limited to 10 calls per client address per 60 s (`rate_limited`, 
 
 ### Headers
 
-| Header                 | Direction | Value                                                          |
-| ---------------------- | --------- | -------------------------------------------------------------- |
-| `authorization`        | request   | `DPoP <accessToken>`                                           |
-| `dpop`                 | request   | DPoP proof JWT                                                 |
-| `traceparent`          | request   | W3C `00-<32 hex>-<16 hex>-<2 hex>`, the device's span          |
-| `x-fleetlink-trace-id` | response  | the trace the machine recorded the request under, every answer |
-| `www-authenticate`     | response  | `DPoP error="<code>"` on 401                                   |
+| Header          | Direction | Value                                                 |
+| --------------- | --------- | ----------------------------------------------------- |
+| `authorization` | request   | `DPoP <accessToken>`                                  |
+| `dpop`          | request   | DPoP proof JWT                                        |
+| `traceparent`   | request   | W3C `00-<32 hex>-<16 hex>-<2 hex>`, the device's span |
+
+Neither browsers nor Node's `WebSocket` can set headers on an upgrade, so the device sends its connect span as `?traceparent=` on `/fleetlink/ws`. A `traceparent` header, when present, wins.
+| `x-fleetlink-trace-id` | response | the trace the machine recorded the request under, every answer |
+| `www-authenticate` | response | `DPoP error="<code>"` on 401 |
 
 ### DPoP proofs (RFC 9449)
 
-| Part    | Value                                                                                                                                    |
-| ------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| Header  | `{ typ: "dpop+jwt", alg: "ES256", jwk: <device public JWK> }`                                                                            |
-| Payload | `{ htm, htu, jti, iat, ath? }`. `htu` has no query or fragment. `ath` = base64url SHA-256 of the access token, required when one is sent |
-| Window  | `iat` at most 300 s old, at most 5 s ahead                                                                                               |
-| Replay  | each `(thumbprint, jti)` once within the window (`proof_replayed`)                                                                       |
-| `htu`   | must match the request URL, or a `publishedOrigins` entry + path behind a proxy that rewrites `Host`                                     |
+| Part    | Value                                                                                                                                                                |
+| ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Header  | `{ typ: "dpop+jwt", alg: "ES256", jwk: <device public JWK> }`                                                                                                        |
+| Payload | `{ htm, htu, jti, iat, ath? }`. `htu` has no query or fragment. `ath` = base64url SHA-256 of the access token, required when one is sent                             |
+| Window  | `iat` at most 300 s old, at most 5 s ahead                                                                                                                           |
+| Replay  | each `(thumbprint, jti)` once within the window (`proof_replayed`)                                                                                                   |
+| `htu`   | the request's path on an origin the machine knows: a listener's own origin or a published endpoint's `httpUrl`, never one built from `Host` or a sealed body's claim |
 
 Failure codes: `missing_proof`, `malformed_proof`, `key_mismatch`, `method_mismatch`, `url_mismatch`, `access_token_hash_mismatch`, `time_window`, `invalid_signature`, `invalid_proof`.
 
@@ -116,19 +118,22 @@ Only origins in `allowedOrigins` get CORS headers; a socket upgrade with any oth
 
 One JSON text message per frame, discriminated by `t`, at most 1 MiB. A message that fails `parseFrame` closes the socket with 4400.
 
-| `t`          | Direction | Fields                                                                                  |
-| ------------ | --------- | --------------------------------------------------------------------------------------- |
-| `hello`      | M → D     | `v: 1`, `epoch`, `sessionId`, `scopes`, `machine` (thumbprint), `heartbeatMs`, `trace?` |
-| `snapshot`   | M → D     | `topic`, `seq`, `data`, `trace?`                                                        |
-| `event`      | M → D     | `topic`, `seq` (from 1 per topic, no gaps), `data`, `at` (ms), `trace?`                 |
-| `gap`        | M → D     | `topic`, `from`, `oldest`, `head`, `trace?`; a `snapshot` follows                       |
-| `req`        | D → M     | `id`, `method`, `params?`, `timeoutMs` (> 0), `trace` (traceparent)                     |
-| `res`        | M → D     | `id`, `ok: true`, `result?`, `trace` or `id`, `ok: false`, `error`, `trace`             |
-| `ping`       | both      | `ts`                                                                                    |
-| `pong`       | both      | `ts`, echoed                                                                            |
-| `env-open`   | D → M     | `v: 1`, `sessionId`, `client` (JWK), `epk` (JWK), `nonce`, `iat` (s), `sig`             |
-| `env-accept` | M → D     | `v: 1`, `epk` (JWK), `nonce`, `sig`                                                     |
-| `sealed`     | both      | `n` (counter from 0 per direction), `d` (base64url ciphertext + tag)                    |
+| `t`          | Direction | Fields                                                                                                |
+| ------------ | --------- | ----------------------------------------------------------------------------------------------------- |
+| `hello`      | M → D     | `v: 1`, `epoch`, `sessionId`, `scopes`, `machine` (thumbprint), `heartbeatMs`, `endpoints?`, `trace?` |
+| `endpoints`  | M → D     | `endpoints` (`RouteEndpoint[]`), after `hello`, when the machine's published endpoints change         |
+| `snapshot`   | M → D     | `topic`, `seq`, `data`, `trace?`                                                                      |
+| `event`      | M → D     | `topic`, `seq` (from 1 per topic, no gaps), `data`, `at` (ms), `trace?`                               |
+| `gap`        | M → D     | `topic`, `from`, `oldest`, `head`, `trace?`; a `snapshot` follows                                     |
+| `req`        | D → M     | `id`, `method`, `params?`, `timeoutMs` (> 0), `trace` (traceparent)                                   |
+| `res`        | M → D     | `id`, `ok: true`, `result?`, `trace` or `id`, `ok: false`, `error`, `trace`                           |
+| `ping`       | both      | `ts`                                                                                                  |
+| `pong`       | both      | `ts`, echoed                                                                                          |
+| `env-open`   | D → M     | `v: 1`, `sessionId`, `client` (JWK), `epk` (JWK), `nonce`, `iat` (s), `sig`                           |
+| `env-accept` | M → D     | `v: 1`, `epk` (JWK), `nonce`, `sig`                                                                   |
+| `sealed`     | both      | `n` (counter from 0 per direction), `d` (base64url ciphertext + tag)                                  |
+
+`hello.endpoints` and the `endpoints` frame carry the endpoints the machine publishes now, in its order of preference. The device probes them first on its next attempt, keeps the endpoints it had after them, and hands the merged list to the host app to store with the credential, so a route renamed after pairing (a new tunnel name) still reaches the machine.
 
 The machine pings every `heartbeatMs` (15 s); silence for twice that means the socket is dead. The machine answers a `req` within `machineDeadlineMs(timeoutMs)`: `timeoutMs − 1000`, or half when `timeoutMs` ≤ 2000. Default `timeoutMs` is 15000.
 
@@ -140,7 +145,7 @@ The machine pings every `heartbeatMs` (15 s); silence for twice that means the s
 | `unsubscribe` | `{ topic }`                | `{ topic }`             | no more frames for the topic                                                        |
 | `trace.get`   | `{ traceId }`              | `{ spans: Span[] }`     |                                                                                     |
 
-`mode` is `gap` when `from` is older than the log holds or `epoch` differs from the current `hello.epoch`. Each topic keeps 1000 events.
+`mode` is `gap` when `from` is older than the log holds, or `from` is above 0 and `epoch` is missing or differs from the current `hello.epoch`. Each topic keeps 1000 events.
 
 ### Close codes
 
@@ -192,7 +197,7 @@ A frame that fails to open closes the socket with 4400 and the channel refuses e
 
 ## Tracing
 
-Every hop (`client`, `route`, `machine`, `handler`) records spans under one trace id. HTTP carries the parent in `traceparent`; frames carry it in `trace`. The machine answers every HTTP call with `x-fleetlink-trace-id` and puts `traceId` in every error, so a person can quote it and `trace.get` returns the machine's spans.
+Every hop (`client`, `route`, `machine`, `handler`) records spans under one trace id. HTTP carries the parent in `traceparent` (the socket upgrade in `?traceparent=`); frames carry it in `trace`. The machine answers every HTTP call with `x-fleetlink-trace-id` and puts `traceId` in every error, so a person can quote it and `trace.get` returns the machine's spans.
 
 | Span field                      | Meaning                                      |
 | ------------------------------- | -------------------------------------------- |

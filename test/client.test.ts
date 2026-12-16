@@ -521,7 +521,10 @@ describe("connect", () => {
     machine.log.append("t", 1);
     machine.log.append("t", 2);
     const messages: StreamMessage[] = [];
-    opened.connection.subscribe("t", (message) => messages.push(message), { from: 1 });
+    opened.connection.subscribe("t", (message) => messages.push(message), {
+      from: 1,
+      epoch: machine.log.epoch,
+    });
     await until(() => messages.length === 1, "the replay");
     expect(messages).toEqual([expect.objectContaining({ kind: "event", seq: 2 })]);
   });
@@ -782,7 +785,9 @@ describe("sealed transport", () => {
     connections.push(connection);
     expect(await connection.request("echo", "sealed")).toBe("sealed");
     expect(scripted).toHaveLength(1);
-    expect(scripted[0]!.url).toBe("wss://tunnel.example/fleetlink/ws");
+    expect(scripted[0]!.url).toMatch(
+      /^wss:\/\/tunnel\.example\/fleetlink\/ws\?traceparent=00-[0-9a-f]{32}-[0-9a-f]{16}-01$/,
+    );
     expect(scripted[0]!.sent.map((frame) => frame.t)).toEqual(["env-open", "sealed"]);
     connection.close();
     expect(scripted[0]!.readyState).toBe(3);
