@@ -6,10 +6,13 @@ import type { KeyPair } from "../shared/keys.ts";
 import type { Route } from "../shared/route.ts";
 import type { PairingStore } from "../shared/stores.ts";
 import type { SpanRecorder, TraceContext } from "../shared/trace.ts";
-import type { Credential, PairingLinkPayload, TicketResponse } from "../shared/wire.ts";
+import type { PairingLinkPayload, TicketResponse } from "../shared/wire.ts";
 import type { ReplayGuard } from "../identity/index.ts";
 
 export { buildPairingLink, type BuildPairingLinkInput, readPairingLink } from "./link.ts";
+export { createPairingAuthority } from "./authority.ts";
+export { redeemPairing } from "./redeem.ts";
+export { memoryPairingStore } from "./store.ts";
 export type {
   Credential,
   PairingLinkPayload,
@@ -149,17 +152,6 @@ export interface PairingAuthority {
   onRevoke(listener: (event: RevokeEvent) => void): () => void;
 }
 
-export function createPairingAuthority(
-  options: PairingAuthorityOptions,
-): Promise<PairingAuthority> {
-  throw new Error("fleetlink: not implemented");
-}
-
-/** A `PairingStore` in `Map`s. Lost on restart, so paired devices must pair again. */
-export function memoryPairingStore(): PairingStore {
-  throw new Error("fleetlink: not implemented");
-}
-
 export interface RedeemPairingInput {
   /** A pairing link or its parsed payload. */
   readonly target: string | URL | PairingLinkPayload;
@@ -173,13 +165,4 @@ export interface RedeemPairingInput {
   readonly fetch?: typeof fetch;
   readonly trace?: SpanRecorder;
   readonly signal?: AbortSignal;
-}
-
-/**
- * Device side: resolves a route, reads the machine descriptor and checks its thumbprint against the
- * link (`machine_mismatch`), then redeems: a DPoP-signed JSON body on a private endpoint, a body
- * sealed to the machine key on one that needs the envelope.
- */
-export function redeemPairing(input: RedeemPairingInput): Promise<Credential> {
-  throw new Error("fleetlink: not implemented");
 }

@@ -46,6 +46,15 @@ export function randomHex(bytes: number): string {
   return Array.from(randomBytes(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+/** Compares two strings in time that depends only on their lengths, for secrets and their hashes. */
+export function constantTimeEqual(left: string, right: string): boolean {
+  const a = utf8(left);
+  const b = utf8(right);
+  let difference = a.length ^ b.length;
+  for (let i = 0; i < Math.max(a.length, b.length); i++) difference |= (a[i] ?? 0) ^ (b[i] ?? 0);
+  return difference === 0;
+}
+
 /** SHA-256 as base64url. Stores keep this hash of a secret, never the secret. */
 export async function sha256Base64Url(input: string | Uint8Array<ArrayBuffer>): Promise<string> {
   const bytes = typeof input === "string" ? utf8(input) : input;
