@@ -32,10 +32,9 @@ interface Setup {
   readonly authority: PairingAuthority;
 }
 
-async function setup(): Promise<Setup> {
+async function setup(store: PairingStore = memoryPairingStore()): Promise<Setup> {
   const clock = fakeClock();
   const recorder = memoryRecorder();
-  const store = memoryPairingStore();
   const machineKey = await createKeyPair({ extractable: true });
   const device = await createKeyPair();
   const authority = await createPairingAuthority({ machineKey, store, clock, trace: recorder });
@@ -283,6 +282,38 @@ describe("redeem", () => {
       expect(error.code).toBe("grant_invalid");
       expect(error.message).toBe("This pairing grant is not valid.");
     }
+  });
+
+  it("revokes the session a consumed grant opened when the grant is revoked", async () => {
+    const ctx = await setup();
+    const { grant, session } = await paired(ctx);
+    const heard: unknown[] = [];
+    ctx.authority.onRevoke((event) => heard.push(event));
+    expect(await ctx.authority.revoke(grant.id)).toBe(true);
+    expect(heard).toEqual([
+      { id: grant.id, kind: "grant" },
+      { id: session.sessionId, kind: "session" },
+    ]);
+    const error = await failure(ctx.authority.checkSession(session.sessionId));
+    expect(error.code).toBe("session_revoked");
+  });
+
+  it("revokes the new session when its grant is revoked while the redeem is storing it", async () => {
+    const inner = memoryPairingStore();
+    let revoking: (() => Promise<boolean>) | null = null;
+    const ctx = await setup({
+      ...inner,
+      async putSession(session) {
+        await revoking?.();
+        await inner.putSession(session);
+      },
+    });
+    const grant = await ctx.authority.createGrant({ scopes: ["read"] });
+    revoking = () => ctx.authority.revoke(grant.id);
+    expect((await failure(redeem(ctx, grant.secret))).code).toBe("grant_invalid");
+    const { sessions } = await inner.list();
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]!.revokedAt).not.toBeNull();
   });
 
   it("refuses a replayed proof without spending the second grant", async () => {

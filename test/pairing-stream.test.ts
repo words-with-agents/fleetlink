@@ -13,7 +13,7 @@ import {
 import { loopbackRoute } from "../src/routes/index.ts";
 import { createEventLog, createMachineEndpoint } from "../src/stream/index.ts";
 
-it("pairs, gets a ticket, opens a socket, and loses it on revoke", async () => {
+it("pairs, gets a ticket, opens a socket, and loses it when its grant is revoked", async () => {
   const authority = await createPairingAuthority({
     machineKey: await createKeyPair({ extractable: true }),
     store: memoryPairingStore(),
@@ -80,7 +80,8 @@ it("pairs, gets a ticket, opens a socket, and loses it on revoke", async () => {
       machine: authority.machineThumbprint,
     });
 
-    expect(await authority.revoke(credential.sessionId)).toBe(true);
+    // Revoking the consumed grant revokes the session it opened, and so closes the socket.
+    expect(await authority.revoke(grant.id)).toBe(true);
     expect(await closed).toEqual({ code: CLOSE_CODES.revoked, reason: "session_revoked" });
 
     const again = await redeemPairing({ target: link, key, routes: [route] }).catch(

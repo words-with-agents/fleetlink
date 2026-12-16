@@ -161,6 +161,12 @@ export async function createPairingAuthority(
           lastSeenAt: null,
         };
         await store.putSession(record);
+        // A revoke that landed between consuming the grant and storing the session missed it.
+        const { grants } = await store.list();
+        if (grants.find((stored) => stored.id === grant.id)?.revokedAt !== null) {
+          await store.revoke(record.id, clock.now());
+          throw new FleetlinkError("grant_invalid", "This pairing grant is not valid.");
+        }
         annotate({ session: record.id });
         return { session: toSession(record), accessToken };
       });
@@ -247,14 +253,25 @@ export async function createPairingAuthority(
     },
 
     async revoke(id) {
-      const kind = await store.revoke(id, clock.now());
+      const now = clock.now();
+      const kind = await store.revoke(id, now);
       if (!kind) return false;
-      const event: RevokeEvent = { id, kind };
-      for (const listener of revokeListeners) {
-        try {
-          listener(event);
-        } catch {
-          // One broken listener must not keep the others, or the caller, from hearing it.
+      const events: RevokeEvent[] = [{ id, kind }];
+      if (kind === "grant") {
+        const { sessions } = await store.list();
+        for (const session of sessions) {
+          if (session.grantId !== id || session.revokedAt !== null) continue;
+          await store.revoke(session.id, now);
+          events.push({ id: session.id, kind: "session" });
+        }
+      }
+      for (const event of events) {
+        for (const listener of revokeListeners) {
+          try {
+            listener(event);
+          } catch {
+            // One broken listener must not keep the others, or the caller, from hearing it.
+          }
         }
       }
       return true;

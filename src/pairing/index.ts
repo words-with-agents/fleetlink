@@ -146,7 +146,11 @@ export interface PairingAuthority {
     readonly grants: readonly GrantInfo[];
     readonly sessions: readonly SessionInfo[];
   }>;
-  /** Revokes a grant or session by id. Resolves false when neither exists. Listeners hear it before it resolves. */
+  /**
+   * Revokes a grant or session by id. Resolves false when neither exists. Revoking a grant that was
+   * already redeemed also revokes the session it opened, which closes that session's sockets: the
+   * safer reading of "take back this pairing". Listeners hear each revocation before it resolves.
+   */
   revoke(id: string): Promise<boolean>;
   /** The machine endpoint listens here to close a revoked session's sockets. */
   onRevoke(listener: (event: RevokeEvent) => void): () => void;
