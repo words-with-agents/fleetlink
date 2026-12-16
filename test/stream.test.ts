@@ -251,6 +251,42 @@ describe("machine endpoint over HTTP", () => {
     expect((await redeem("a")).status).toBe(401);
   });
 
+  it("keys the public redeem limit on CF-Connecting-IP when cloudflared is the loopback peer", async () => {
+    const clock = fakeClock();
+    const { endpoint } = await start({ clock, redeemLimit: { max: 1, windowMs: 60_000 } });
+    const redeem = (clientAddress: string, client?: string) =>
+      endpoint.fetch(
+        new Request("http://127.0.0.1/fleetlink/redeem", {
+          method: "POST",
+          headers: client ? { "cf-connecting-ip": client } : {},
+          body: JSON.stringify({ secret: "wrong" }),
+        }),
+        { clientAddress, exposure: "public" },
+      );
+    expect((await redeem("127.0.0.1", "203.0.113.1")).status).not.toBe(429);
+    expect((await redeem("127.0.0.1", "203.0.113.2")).status).not.toBe(429);
+    expect((await redeem("127.0.0.1", "203.0.113.1")).status).toBe(429);
+    expect((await redeem("::ffff:127.0.0.1", "203.0.113.2")).status).toBe(429);
+    // A peer that is not loopback is the client itself, whatever header it sends.
+    expect((await redeem("198.51.100.7", "203.0.113.3")).status).not.toBe(429);
+    expect((await redeem("198.51.100.7", "203.0.113.4")).status).toBe(429);
+  });
+
+  it("bounds the redeem limiter: past 1024 clients in a window, new ones wait for the next", async () => {
+    const clock = fakeClock();
+    const { endpoint } = await start({ clock, redeemLimit: { max: 1, windowMs: 60_000 } });
+    const redeem = (clientAddress: string) =>
+      endpoint.fetch(
+        new Request("http://127.0.0.1/fleetlink/redeem", { method: "POST", body: "{}" }),
+        { clientAddress },
+      );
+    for (let i = 0; i < 1024; i += 1)
+      expect((await redeem(`10.0.${i >> 8}.${i & 255}`)).status).not.toBe(429);
+    expect((await redeem("10.9.9.9")).status).toBe(429);
+    clock.advance(60_000);
+    expect((await redeem("10.9.9.9")).status).not.toBe(429);
+  });
+
   it("issues a ticket to an authenticated session, and only on a private listener", async () => {
     const { url, endpoint } = await start();
     const response = await fetch(`${url}/fleetlink/ticket`, {
