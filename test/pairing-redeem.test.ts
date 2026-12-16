@@ -3,8 +3,8 @@ import { fromBase64Url, fromUtf8, toBase64Url, utf8 } from "../src/shared/encodi
 import { FleetlinkError } from "../src/shared/errors.ts";
 import type { KeyPair, PublicJwk } from "../src/shared/keys.ts";
 import type { Route, RouteEndpoint } from "../src/shared/route.ts";
-import type { SealedBox } from "../src/shared/wire.ts";
-import { createKeyPair, verifyProof } from "../src/identity/index.ts";
+import type { ErrorBody, SealedBox } from "../src/shared/wire.ts";
+import { createKeyPair, createProof, verifyProof } from "../src/identity/index.ts";
 import {
   buildPairingLink,
   createPairingAuthority,
@@ -34,9 +34,10 @@ const unusedSealTo: RedeemDeps = {
   sealTo: () => Promise.reject(new Error("a private endpoint must not seal")),
 };
 
-async function machine() {
+async function machine(endpoints: readonly RouteEndpoint[] = [PRIVATE, PUBLIC]) {
   const authority = await createPairingAuthority({ machineKey: await createKeyPair() });
   const endpoint = createMachineEndpoint({
+    endpoints,
     pairing: authority,
     log: createEventLog(),
     snapshot: () => undefined,
@@ -313,5 +314,53 @@ describe("redeemPairing on an endpoint that needs the envelope", () => {
       ),
     );
     expect(error.code).toBe("envelope_required");
+  });
+});
+
+describe("the redeem proof's htu", () => {
+  async function redeemAt(requestUrl: string, proofUrl: string) {
+    const { authority, fetch } = await machine();
+    const { grant } = await link(authority);
+    const key = await createKeyPair();
+    const proof = await createProof({ key, method: "POST", url: proofUrl });
+    const response = await fetch(requestUrl, {
+      method: "POST",
+      headers: { dpop: proof, "content-type": "application/json" },
+      body: JSON.stringify({ secret: grant.secret }),
+    });
+    return {
+      status: response.status,
+      body: (await response.json()) as { tokenType?: string; error?: { code: string } },
+    };
+  }
+
+  it("refuses a proof made for another host, replayed here with that host in Host", async () => {
+    const other = "https://other.example.com/fleetlink/redeem";
+    const answer = await redeemAt(other, other);
+    expect(answer.status).toBe(401);
+    expect(answer.body.error?.code).toBe("url_mismatch");
+  });
+
+  it("accepts a proof for a published endpoint when a proxy rewrote Host", async () => {
+    const answer = await redeemAt(
+      "http://127.0.0.1:9/fleetlink/redeem",
+      `${PRIVATE.httpUrl}/fleetlink/redeem`,
+    );
+    expect(answer.status).toBe(200);
+    expect(answer.body.tokenType).toBe("DPoP");
+  });
+
+  it("refuses every proof when the machine knows no origin of its own", async () => {
+    const { authority, fetch } = await machine([]);
+    const { grant } = await link(authority);
+    const url = `${PRIVATE.httpUrl}/fleetlink/redeem`;
+    const proof = await createProof({ key: await createKeyPair(), method: "POST", url });
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { dpop: proof },
+      body: JSON.stringify({ secret: grant.secret }),
+    });
+    expect(response.status).toBe(401);
+    expect(((await response.json()) as ErrorBody).error.code).toBe("url_mismatch");
   });
 });

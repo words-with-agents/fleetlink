@@ -82,6 +82,14 @@ async function start(clock?: FakeClock) {
     snapshot: () => ({ data: "state" }),
     handlers: {},
     scopesFor: () => [],
+    endpoints: [
+      {
+        route: "test-tunnel",
+        httpUrl: "https://box.example",
+        wsUrl: "wss://box.example/fleetlink/ws",
+        needsEnvelope: true,
+      },
+    ],
     ...(clock ? { clock } : {}),
   });
   endpoints.push(endpoint);
@@ -145,7 +153,13 @@ describe("public listener", () => {
       sessionId: "redeemed",
       accessToken: "access-token",
     });
-    expect(pairing.redeemCalls[0]).toMatchObject({ proof: "jwt", url: htu, method: "POST" });
+    // The proof is checked for the path on the machine's own origins, not for the box's own claim.
+    expect(pairing.redeemCalls[0]).toMatchObject({
+      proof: "jwt",
+      url: `${listener.url}/fleetlink/redeem`,
+      acceptedOrigins: [listener.url, "https://box.example"],
+      method: "POST",
+    });
 
     const wrongPath = await fetch(`${listener.url}/fleetlink/redeem`, {
       method: "POST",

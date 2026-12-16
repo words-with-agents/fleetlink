@@ -63,11 +63,9 @@ export interface MachineEndpointOptions {
    */
   readonly allowedOrigins?: readonly string[];
   /**
-   * Origins the machine is published at, for DPoP `htu` checks behind a proxy that rewrites `Host`
-   * (`tailscale serve`). Pass the `httpUrl`s of the endpoints in your pairing links.
+   * The endpoints the machine is published at now; see `MachineEndpoint.setEndpoints`. Default none.
+   * A DPoP `htu` must name a listener's own origin or one of these `httpUrl`s, whatever `Host` says.
    */
-  readonly publishedOrigins?: () => readonly string[];
-  /** The endpoints the machine is published at now; see `MachineEndpoint.setEndpoints`. Default none. */
   readonly endpoints?: readonly RouteEndpoint[];
   /** Default `DEFAULTS.heartbeatMs`. */
   readonly heartbeatMs?: number;

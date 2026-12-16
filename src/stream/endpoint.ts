@@ -68,7 +68,10 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
     recorder,
     clock,
     allowedOrigins,
-    publishedOrigins: options.publishedOrigins,
+    knownOrigins: () => [
+      ...[...listeners].map((listener) => listener.url),
+      ...endpoints.map((endpoint) => endpoint.httpUrl),
+    ],
     redeemLimit: options.redeemLimit ?? DEFAULTS.redeemLimit,
   });
 

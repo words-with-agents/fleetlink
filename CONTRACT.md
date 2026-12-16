@@ -91,13 +91,13 @@ Neither browsers nor Node's `WebSocket` can set headers on an upgrade, so the de
 
 ### DPoP proofs (RFC 9449)
 
-| Part    | Value                                                                                                                                    |
-| ------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| Header  | `{ typ: "dpop+jwt", alg: "ES256", jwk: <device public JWK> }`                                                                            |
-| Payload | `{ htm, htu, jti, iat, ath? }`. `htu` has no query or fragment. `ath` = base64url SHA-256 of the access token, required when one is sent |
-| Window  | `iat` at most 300 s old, at most 5 s ahead                                                                                               |
-| Replay  | each `(thumbprint, jti)` once within the window (`proof_replayed`)                                                                       |
-| `htu`   | must match the request URL, or a `publishedOrigins` entry + path behind a proxy that rewrites `Host`                                     |
+| Part    | Value                                                                                                                                                                |
+| ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Header  | `{ typ: "dpop+jwt", alg: "ES256", jwk: <device public JWK> }`                                                                                                        |
+| Payload | `{ htm, htu, jti, iat, ath? }`. `htu` has no query or fragment. `ath` = base64url SHA-256 of the access token, required when one is sent                             |
+| Window  | `iat` at most 300 s old, at most 5 s ahead                                                                                                                           |
+| Replay  | each `(thumbprint, jti)` once within the window (`proof_replayed`)                                                                                                   |
+| `htu`   | the request's path on an origin the machine knows: a listener's own origin or a published endpoint's `httpUrl`, never one built from `Host` or a sealed body's claim |
 
 Failure codes: `missing_proof`, `malformed_proof`, `key_mismatch`, `method_mismatch`, `url_mismatch`, `access_token_hash_mismatch`, `time_window`, `invalid_signature`, `invalid_proof`.
 
