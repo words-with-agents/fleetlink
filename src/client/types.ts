@@ -85,6 +85,8 @@ export type StreamMessage =
       readonly seq: number;
       readonly data: unknown;
       readonly at: number;
+      /** The span that appended it, e.g. the handler of the request that caused it. */
+      readonly trace?: TraceContext;
     }
   | {
       readonly kind: "gap";

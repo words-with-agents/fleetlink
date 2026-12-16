@@ -1,0 +1,123 @@
+// The device connection against the real pairing authority and machine endpoint on loopback: trace
+// links across the socket, endpoints the machine announces after pairing, and epoch-checked cursors.
+import { afterEach, describe, expect, it } from "vite-plus/test";
+import type { RouteEndpoint } from "../src/shared/route.ts";
+import type { Credential } from "../src/shared/wire.ts";
+import { createKeyPair } from "../src/identity/index.ts";
+import {
+  buildPairingLink,
+  createPairingAuthority,
+  redeemPairing,
+  type PairingAuthority,
+} from "../src/pairing/index.ts";
+import { loopbackRoute } from "../src/routes/index.ts";
+import {
+  connect,
+  createEventLog,
+  createMachineEndpoint,
+  type Connection,
+  type ConnectOptions,
+  type EventLog,
+  type Handlers,
+  type MachineEndpoint,
+  type MachineListener,
+  type StreamMessage,
+} from "../src/stream/index.ts";
+import { newTrace } from "../src/trace/index.ts";
+import { memoryRecorder } from "./stream-helpers.ts";
+
+async function until(check: () => boolean, what: string): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+const cleanups: Array<() => unknown> = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+const route = loopbackRoute();
+
+async function machine(
+  authority: PairingAuthority,
+  handlers: (log: EventLog) => Handlers = () => ({}),
+) {
+  const log = createEventLog();
+  const recorder = memoryRecorder();
+  const endpoint: MachineEndpoint = createMachineEndpoint({
+    pairing: authority,
+    log,
+    snapshot: (topic) => ({ data: { topic } }),
+    handlers: handlers(log),
+    scopesFor: () => [],
+    trace: recorder,
+  });
+  cleanups.push(() => endpoint.close());
+  const publish = async () => {
+    const listener: MachineListener = await endpoint.listen();
+    const published = await route.publish!(listener.origin);
+    return { listener, endpoint: published.endpoint };
+  };
+  return { log, recorder, endpoint, publish };
+}
+
+async function pair(authority: PairingAuthority, endpoints: readonly RouteEndpoint[]) {
+  const grant = await authority.createGrant({ scopes: ["read"] });
+  const link = buildPairingLink({
+    base: "https://app.example/pair",
+    payload: {
+      v: 1,
+      endpoints,
+      machineThumbprint: authority.machineThumbprint,
+      secret: grant.secret,
+    },
+  });
+  const key = await createKeyPair();
+  const credential = await redeemPairing({ target: link, key, routes: [route] });
+  return { key, credential };
+}
+
+function open(
+  device: { key: ConnectOptions["key"]; credential: Credential },
+  extra: Partial<ConnectOptions> = {},
+): Connection {
+  const connection = connect({
+    ...device,
+    routes: [route],
+    backoff: { initialMs: 10, maxMs: 40 },
+    wakeups: () => () => {},
+    ...extra,
+  });
+  cleanups.push(() => connection.close());
+  return connection;
+}
+
+const authority = () =>
+  createKeyPair({ extractable: true }).then((machineKey) => createPairingAuthority({ machineKey }));
+
+describe("traces across the socket", () => {
+  it("delivers the trace of the request whose handler appended an event", async () => {
+    const pairing = await authority();
+    const box = await machine(pairing, (log) => ({
+      send: (params, context) => {
+        log.append("chat", params, { trace: context.trace });
+        return { sent: true };
+      },
+    }));
+    const { endpoint } = await box.publish();
+    const connection = open(await pair(pairing, [endpoint]));
+    const messages: StreamMessage[] = [];
+    connection.subscribe("chat", (message) => messages.push(message));
+    await until(() => messages.some((m) => m.kind === "snapshot"), "snapshot");
+
+    const parent = newTrace();
+    await connection.request("send", { text: "hi" }, { trace: parent });
+    await until(() => messages.some((m) => m.kind === "event"), "event");
+    const event = messages.find((m) => m.kind === "event");
+    expect(event).toMatchObject({ kind: "event", data: { text: "hi" } });
+    expect(event?.kind === "event" && event.trace?.traceId).toBe(parent.traceId);
+  });
+});

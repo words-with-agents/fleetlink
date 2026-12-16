@@ -20,7 +20,7 @@ import { DEFAULTS, HEADERS, PATHS, TICKET_QUERY_PARAM, type ErrorBody } from "..
 import { openChannel, type Channel, type OpenChannelInput } from "../envelope/index.ts";
 import { createProof } from "../identity/index.ts";
 import { resolveRoute } from "../routes/resolve.ts";
-import { formatTraceparent, startSpan } from "../trace/index.ts";
+import { formatTraceparent, parseTraceparent, startSpan } from "../trace/index.ts";
 import { backoffDelay, browserWakeups } from "./backoff.ts";
 import { plainTransport, sealedTransport, type Transport } from "./transport.ts";
 import type {
@@ -357,17 +357,20 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
           seq: frame.seq,
           data: frame.data,
         });
-      case "event":
+      case "event": {
         if (subscription.cursor !== null && frame.seq <= subscription.cursor) return;
         subscription.cursor = frame.seq;
         subscription.epoch = session.epoch;
+        const trace = parseTraceparent(frame.trace);
         return emit(subscription, {
           kind: "event",
           topic: frame.topic,
           seq: frame.seq,
           data: frame.data,
           at: frame.at,
+          ...(trace ? { trace } : {}),
         });
+      }
       case "gap":
         // State lost: the snapshot that follows sets the cursor again.
         subscription.cursor = null;
