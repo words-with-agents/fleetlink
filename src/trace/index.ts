@@ -70,6 +70,7 @@ export interface StartSpanInput {
   readonly hop: Hop;
   readonly name: string;
   readonly attributes?: Readonly<Record<string, string | number | boolean>>;
+  /** Default: the wall time in fractional milliseconds from a monotonic source. */
   readonly clock?: Clock;
 }
 
@@ -80,7 +81,8 @@ type Attributes = Readonly<Record<string, string | number | boolean>>;
  * nothing. Never throws. A span under an unsampled parent is not recorded.
  */
 export function startSpan(recorder: SpanRecorder | undefined, input: StartSpanInput): ActiveSpan {
-  const clock = input.clock ?? systemClock;
+  // The system clock counts whole milliseconds; an injected one (a test's) is used as is.
+  const clock = input.clock === undefined || input.clock === systemClock ? precise : input.clock;
   const context = input.parent ? childSpan(input.parent) : newTrace();
   const parentId = input.parent?.spanId ?? null;
   const startMs = safeNow(clock, Date.now());
@@ -118,7 +120,13 @@ export function startSpan(recorder: SpanRecorder | undefined, input: StartSpanIn
   };
 }
 
-function safeNow(clock: Clock, fallback: number): number {
+// Spans that start in the same millisecond still sort by start: epoch milliseconds with a fraction,
+// counted by the monotonic clock from the wall time the page or process started at.
+const precise: Pick<Clock, "now"> = {
+  now: () => performance.timeOrigin + performance.now(),
+};
+
+function safeNow(clock: Pick<Clock, "now">, fallback: number): number {
   try {
     return clock.now();
   } catch {

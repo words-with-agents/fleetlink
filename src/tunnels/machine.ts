@@ -20,11 +20,11 @@ import type {
 } from "../shared/route.ts";
 import { ROUTE_IDS } from "../shared/route.ts";
 import type { ActiveSpan, SpanRecorder, TraceContext } from "../shared/trace.ts";
-import { PATHS } from "../shared/wire.ts";
 import { newTrace, startSpan } from "../trace/index.ts";
 import type { BackoffOptions } from "../client/index.ts";
 import { assertLoopbackOrigin } from "../routes/loopback.ts";
 import { loopbackUrlHost, probeEndpoint } from "../routes/probe.ts";
+import { tunnelEndpoint, tunnelRoute, type TunnelRouteId } from "../routes/tunnel.ts";
 
 /** The cloudflared release this library pins, with a SHA-256 per platform. */
 export const CLOUDFLARED_VERSION = "2026.5.2";
@@ -285,8 +285,12 @@ export interface TunnelSupervisor {
   readonly state: TunnelState;
   /** The public `https://` URL once known. */
   readonly url: string | null;
-  /** Resolves with the public URL once cloudflared reports a connection; rejects with `tunnel_exited` on `failed`. */
-  ready(options?: { readonly signal?: AbortSignal }): Promise<string>;
+  /**
+   * Resolves with the public URL once cloudflared reports a connection; rejects with `tunnel_exited`
+   * on `failed`, and with `tunnel_ready_timeout` when `timeoutMs` passes on the supervisor's clock
+   * first, e.g. while cloudflared prints nothing.
+   */
+  ready(options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number }): Promise<string>;
   onState(listener: (state: TunnelState) => void): () => void;
   /** Stops cloudflared and restarts no more. */
   stop(): Promise<void>;
@@ -353,12 +357,10 @@ export function superviseTunnel(options: SuperviseTunnelOptions): TunnelSupervis
       guarded(() => options.onUrl?.(connectedUrl));
     }
     for (const waiter of waiters) waiter.resolve(url);
-    waiters.clear();
   };
 
   const rejectReady = (error: FleetlinkError) => {
     for (const waiter of waiters) waiter.reject(error);
-    waiters.clear();
   };
 
   const args =
@@ -458,21 +460,36 @@ export function superviseTunnel(options: SuperviseTunnelOptions): TunnelSupervis
         }
         const signal = readyOptions?.signal;
         if (signal?.aborted) return reject(signal.reason);
+        const timeoutMs = readyOptions?.timeoutMs;
+        let timer: unknown = null;
+        const settle = () => {
+          signal?.removeEventListener("abort", onAbort);
+          if (timer !== null) clock.clearTimeout(timer);
+          waiters.delete(waiter);
+        };
         const waiter = {
           resolve: (value: string) => {
-            signal?.removeEventListener("abort", onAbort);
+            settle();
             resolve(value);
           },
           reject: (error: unknown) => {
-            signal?.removeEventListener("abort", onAbort);
+            settle();
             reject(error);
           },
         };
-        const onAbort = () => {
-          waiters.delete(waiter);
-          reject(signal?.reason);
-        };
+        const onAbort = () => waiter.reject(signal?.reason);
         signal?.addEventListener("abort", onAbort, { once: true });
+        if (timeoutMs !== undefined) {
+          timer = clock.setTimeout(() => {
+            timer = null;
+            waiter.reject(
+              new FleetlinkError(
+                "tunnel_ready_timeout",
+                `cloudflared did not connect within ${timeoutMs} ms`,
+              ),
+            );
+          }, timeoutMs);
+        }
         waiters.add(waiter);
       });
     },
@@ -504,42 +521,50 @@ export function superviseTunnel(options: SuperviseTunnelOptions): TunnelSupervis
   };
 }
 
-function tunnelEndpoint(route: string, httpsUrl: string): RouteEndpoint {
-  const host = new URL(httpsUrl).host;
-  return {
-    route,
-    httpUrl: httpsUrl,
-    wsUrl: `wss://${host}${PATHS.socket}`,
-    needsEnvelope: true,
-  };
-}
-
+const DEFAULT_CONNECT_TIMEOUT_MS = 60_000;
 const DEFAULT_READY_TIMEOUT_MS = 60_000;
 const READY_ATTEMPT_MS = 5000;
 const READY_RETRY_MS = 1000;
 
+type TunnelRouteOptions = Pick<
+  QuickTunnelRouteOptions,
+  "backoff" | "connectTimeoutMs" | "onLine" | "probe" | "readyTimeoutMs"
+>;
+
 /**
- * Probes the tunnel's own public endpoint until it serves a public descriptor. A fresh quick-tunnel
- * name takes seconds to resolve, so a failed attempt is retried until the deadline.
+ * Probes the tunnel's public endpoint until it serves a public descriptor and returns the URL that
+ * did. A fresh quick-tunnel name takes seconds to resolve, so a failed attempt is retried until the
+ * deadline, and each attempt asks the supervisor for its URL: a restart during the wait moves it.
  */
 async function awaitReachable(
-  endpoint: RouteEndpoint,
-  options: Pick<QuickTunnelRouteOptions, "probe" | "readyTimeoutMs">,
+  id: TunnelRouteId,
+  supervisor: TunnelSupervisor,
+  options: TunnelRouteOptions,
   signal: AbortSignal | undefined,
-): Promise<void> {
+): Promise<string> {
   const probe = options.probe ?? probeEndpoint;
   const timeoutMs = options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
   const deadline = AbortSignal.timeout(timeoutMs);
   const stop = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  let last = "no attempt";
   for (;;) {
-    const result = await probe(endpoint, { signal: stop, timeoutMs: READY_ATTEMPT_MS });
-    if (result.ok) return;
-    if (!stop.aborted) await pause(READY_RETRY_MS, stop);
+    try {
+      const url = await supervisor.ready({ signal: stop });
+      const result = await probe(tunnelEndpoint(id, url), {
+        signal: stop,
+        timeoutMs: READY_ATTEMPT_MS,
+      });
+      if (result.ok) return url;
+      last = result.code;
+      await pause(READY_RETRY_MS, stop);
+    } catch (error) {
+      if (!stop.aborted) throw error;
+    }
     if (stop.aborted) {
       signal?.throwIfAborted();
       throw new FleetlinkError(
         "route_publish_failed",
-        `the tunnel's public endpoint did not serve a public descriptor within ${timeoutMs} ms (${result.code})`,
+        `the tunnel's public endpoint did not serve a public descriptor within ${timeoutMs} ms (${last})`,
       );
     }
   }
@@ -558,10 +583,10 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 async function publishTunnel(
-  id: string,
+  id: TunnelRouteId,
   binary: string | (() => Promise<string>),
   mode: TunnelMode,
-  options: Pick<QuickTunnelRouteOptions, "backoff" | "onLine" | "probe" | "readyTimeoutMs">,
+  options: TunnelRouteOptions,
   publishOptions: Parameters<NonNullable<Route["publish"]>>[1],
 ) {
   const cloudflared = typeof binary === "string" ? binary : await binary();
@@ -571,6 +596,7 @@ async function publishTunnel(
     mode,
     backoff: options.backoff,
     onLine: options.onLine,
+    // Before `publish` resolves, `awaitReachable` follows the URL; after, the host hears of it.
     onUrl: (url) => {
       if (publishedUrl === null || url === publishedUrl) return;
       publishedUrl = url;
@@ -580,10 +606,12 @@ async function publishTunnel(
     parentTrace: publishOptions?.parentTrace,
   });
   try {
-    publishedUrl = await supervisor.ready({ signal: publishOptions?.signal });
-    const endpoint = tunnelEndpoint(id, publishedUrl);
-    await awaitReachable(endpoint, options, publishOptions?.signal);
-    return { endpoint, close: () => supervisor.stop() };
+    await supervisor.ready({
+      signal: publishOptions?.signal,
+      timeoutMs: options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+    });
+    publishedUrl = await awaitReachable(id, supervisor, options, publishOptions?.signal);
+    return { endpoint: tunnelEndpoint(id, publishedUrl), close: () => supervisor.stop() };
   } catch (error) {
     await supervisor.stop();
     throw error;
@@ -597,15 +625,16 @@ export interface QuickTunnelRouteOptions {
   readonly onLine?: (line: string) => void;
   /** Checks the published endpoint before `publish` resolves. Defaults to the shared probe. */
   readonly probe?: (endpoint: RouteEndpoint, options: ProbeOptions) => Promise<ProbeResult>;
-  /** How long `publish` waits for its public endpoint to answer. Default 60000. */
+  /** How long `publish` waits for cloudflared to connect before `tunnel_ready_timeout`. Default 60000. */
+  readonly connectTimeoutMs?: number;
+  /** How long `publish` then waits for its public endpoint to answer. Default 60000. */
   readonly readyTimeoutMs?: number;
 }
 
 /** Id `quick-tunnel`, envelope required. `publish` supervises a quick tunnel to the origin. */
 export function quickTunnelRoute(options: QuickTunnelRouteOptions): Route {
   return {
-    id: ROUTE_IDS.quickTunnel,
-    needsEnvelope: true,
+    ...tunnelRoute(ROUTE_IDS.quickTunnel),
     async publish(origin, publishOptions) {
       assertLoopbackOrigin(origin);
       return publishTunnel(
@@ -616,7 +645,6 @@ export function quickTunnelRoute(options: QuickTunnelRouteOptions): Route {
         publishOptions,
       );
     },
-    probe: probeEndpoint,
   };
 }
 
@@ -631,7 +659,9 @@ export interface ManagedTunnelRouteOptions {
   readonly onLine?: (line: string) => void;
   /** Checks the published endpoint before `publish` resolves. Defaults to the shared probe. */
   readonly probe?: (endpoint: RouteEndpoint, options: ProbeOptions) => Promise<ProbeResult>;
-  /** How long `publish` waits for its public endpoint to answer. Default 60000. */
+  /** How long `publish` waits for cloudflared to connect before `tunnel_ready_timeout`. Default 60000. */
+  readonly connectTimeoutMs?: number;
+  /** How long `publish` then waits for its public endpoint to answer. Default 60000. */
   readonly readyTimeoutMs?: number;
 }
 
@@ -641,8 +671,7 @@ export interface ManagedTunnelRouteOptions {
  */
 export function managedTunnelRoute(options: ManagedTunnelRouteOptions): Route {
   return {
-    id: ROUTE_IDS.managedTunnel,
-    needsEnvelope: true,
+    ...tunnelRoute(ROUTE_IDS.managedTunnel),
     async publish(origin, publishOptions) {
       assertLoopbackOrigin(origin);
       const expected = options.origin;
@@ -660,6 +689,5 @@ export function managedTunnelRoute(options: ManagedTunnelRouteOptions): Route {
         publishOptions,
       );
     },
-    probe: probeEndpoint,
   };
 }

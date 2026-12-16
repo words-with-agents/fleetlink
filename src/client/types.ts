@@ -102,13 +102,12 @@ export type StreamMessage =
     };
 
 export interface SubscribeOptions {
-  /** Resume after this seq instead of starting from a snapshot. Used by a topic's first listener. */
-  readonly from?: number;
   /**
-   * The epoch `from` was delivered under, from `Connection.cursor`. A non-zero `from` without the
-   * machine's current epoch gets a `gap` and a fresh snapshot, never a silent skip or repeat.
+   * Resume after this cursor, from `Connection.cursor`, instead of starting from a snapshot. Used by
+   * a topic's first listener. A cursor from another machine epoch gets a `gap` and a fresh
+   * snapshot, never a silent skip or repeat. Null starts from a snapshot.
    */
-  readonly epoch?: string;
+  readonly cursor?: StreamCursor | null;
 }
 
 /** Where a topic's stream stands: the last seq delivered and the machine epoch it came from. */
@@ -145,7 +144,10 @@ export interface Connection {
    * a `FleetlinkError` that carries the trace id: the machine's code, `timeout`, or `connection_closed`.
    */
   request<T = unknown>(method: string, params?: unknown, options?: RequestOptions): Promise<T>;
-  /** The topic's cursor, to persist and pass back to `subscribe` after a page load; null before a snapshot. */
+  /**
+   * The topic's cursor, to persist and pass back as `subscribe`'s `{ cursor }` after a page load;
+   * null before a snapshot.
+   */
   cursor(topic: string): StreamCursor | null;
   onState(listener: (status: ConnectionStatus) => void): () => void;
   /**

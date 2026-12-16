@@ -82,6 +82,8 @@ export const ERROR_CODES = [
   "cloudflared_checksum_mismatch",
   /** cloudflared exited and the supervisor has stopped restarting it. */
   "tunnel_exited",
+  /** cloudflared did not report a connection within the time `ready` or `publish` allowed. */
+  "tunnel_ready_timeout",
   "tunnel_limit_exceeded",
   "tunnel_provision_failed",
   "tunnel_deprovision_failed",
@@ -94,10 +96,27 @@ export const ERROR_CODES = [
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
-const codes: ReadonlySet<string> = new Set(ERROR_CODES);
+/**
+ * A code a host defines for a refusal of its own, e.g. `host:session_busy`: `host:` and then 1 to
+ * 64 of `a-z`, `0-9`, `_`, `.` and `-`, starting with a letter or digit. A handler throws it in a
+ * `FleetlinkError` and the device receives it unchanged.
+ */
+export type HostErrorCode = `host:${string}`;
 
+/** A code that may cross the wire: the library's own or a host's. */
+export type WireErrorCode = ErrorCode | HostErrorCode;
+
+const codes: ReadonlySet<string> = new Set(ERROR_CODES);
+const HOST_ERROR_CODE = /^host:[a-z0-9][a-z0-9_.-]{0,63}$/u;
+
+/** True only for the library's own codes. */
 export function isErrorCode(value: unknown): value is ErrorCode {
   return typeof value === "string" && codes.has(value);
+}
+
+/** True for a well-formed host code. */
+export function isHostErrorCode(value: unknown): value is HostErrorCode {
+  return typeof value === "string" && HOST_ERROR_CODE.test(value);
 }
 
 /** The HTTP status a machine endpoint answers with for each code. Client-side codes map to 500. */
@@ -131,6 +150,7 @@ export function errorStatus(code: ErrorCode): number {
       return 400;
     case "timeout":
     case "deadline_exceeded":
+    case "tunnel_ready_timeout":
       return 504;
     case "cloudflare_api_error":
     case "tunnel_provision_failed":
@@ -142,22 +162,25 @@ export function errorStatus(code: ErrorCode): number {
 }
 
 /** An error as it crosses the wire: in HTTP error bodies and in `res` frames. */
-export interface WireError {
-  readonly code: ErrorCode;
+export interface WireError<Code extends WireErrorCode = ErrorCode> {
+  readonly code: Code;
   /** For people. Never contains a secret, token or path. */
   readonly message: string;
   /** The trace the failure belongs to, so a person can quote it. */
   readonly traceId: string;
 }
 
-/** The only error type the library throws or rejects with on purpose. */
-export class FleetlinkError extends Error {
+/**
+ * The only error type the library throws or rejects with on purpose. `Code` is the library's union
+ * unless a host code is given, e.g. `new FleetlinkError("host:session_busy", "The session is busy.")`.
+ */
+export class FleetlinkError<Code extends WireErrorCode = ErrorCode> extends Error {
   override readonly name = "FleetlinkError";
-  readonly code: ErrorCode;
+  readonly code: Code;
   readonly traceId: string | undefined;
 
   constructor(
-    code: ErrorCode,
+    code: Code,
     message: string = code,
     options: { readonly traceId?: string; readonly cause?: unknown } = {},
   ) {
@@ -167,16 +190,28 @@ export class FleetlinkError extends Error {
   }
 
   /** Rebuilds the error a peer sent. */
-  static fromWire(error: WireError): FleetlinkError {
+  static fromWire<C extends WireErrorCode>(error: WireError<C>): FleetlinkError<C> {
     return new FleetlinkError(error.code, error.message, { traceId: error.traceId });
   }
 
   /** The wire form. `traceId` falls back to the given one when the error carries none. */
-  toWire(traceId: string): WireError {
+  toWire(traceId: string): WireError<Code> {
     return { code: this.code, message: this.message, traceId: this.traceId ?? traceId };
   }
 }
 
 export function isFleetlinkError(value: unknown): value is FleetlinkError {
   return value instanceof FleetlinkError;
+}
+
+/** A `FleetlinkError` with a host code, optionally a given one. */
+export function isHostError<C extends HostErrorCode = HostErrorCode>(
+  value: unknown,
+  code?: C,
+): value is FleetlinkError<C> {
+  return (
+    value instanceof FleetlinkError &&
+    isHostErrorCode(value.code) &&
+    (code === undefined || value.code === code)
+  );
 }

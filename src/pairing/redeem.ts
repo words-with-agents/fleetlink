@@ -101,7 +101,27 @@ export async function redeemWith(input: RedeemPairingInput, deps: RedeemDeps): P
     span.end("ok");
     return credential;
   } catch (error) {
-    span.end(isFleetlinkError(error) ? error.code : "internal_error");
+    span.end(codeOf(error));
+    throw error;
+  }
+}
+
+const codeOf = (error: unknown) => (isFleetlinkError(error) ? error.code : "internal_error");
+
+/** Runs one step of the pairing in a child span of `parent` that the machine's span continues. */
+async function step<T>(
+  input: RedeemPairingInput,
+  parent: TraceContext,
+  name: string,
+  run: (headers: Record<string, string>) => Promise<T>,
+): Promise<T> {
+  const span = startSpan(input.trace, { parent, hop: "client", name });
+  try {
+    const value = await run({ [HEADERS.traceparent]: formatTraceparent(span.context) });
+    span.end("ok");
+    return value;
+  } catch (error) {
+    span.end(codeOf(error));
     throw error;
   }
 }
@@ -122,31 +142,27 @@ async function pair(
     fetch: doFetch,
     parentTrace: trace,
   });
-  const headers = { [HEADERS.traceparent]: formatTraceparent(trace) };
-  const machineJwk = await readDescriptor(
-    endpoint,
-    payload.machineThumbprint,
-    doFetch,
-    headers,
-    signal,
+  const machineJwk = await step(input, trace, "client.identity", (headers) =>
+    readDescriptor(endpoint, payload.machineThumbprint, doFetch, headers, signal),
   );
 
   const url = new URL(PATHS.redeem, endpoint.httpUrl).toString();
-  const proof = await createProof({ key: input.key, method: "POST", url });
   const request: RedeemRequest = {
     secret: payload.secret,
     ...(input.label === undefined ? {} : { label: input.label }),
   };
-  const post = (body: unknown, extra: Record<string, string> = {}) =>
-    doFetch(url, {
-      method: "POST",
-      headers: { ...headers, ...extra, "content-type": "application/json" },
-      body: JSON.stringify(body),
-      ...(signal ? { signal } : {}),
-    });
-
-  let answer: unknown;
-  if (endpoint.needsEnvelope) {
+  const answer = await step(input, trace, "client.redeem", async (headers) => {
+    const proof = await createProof({ key: input.key, method: "POST", url });
+    const post = (body: unknown, extra: Record<string, string> = {}) =>
+      doFetch(url, {
+        method: "POST",
+        headers: { ...headers, ...extra, "content-type": "application/json" },
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      });
+    if (!endpoint.needsEnvelope) {
+      return readRedeemResponse(await readAnswer(await post(request, { [HEADERS.dpop]: proof })));
+    }
     const plaintext: SealedRedeemPlaintext = { ...request, proof, htu: url };
     const sealed = await deps.sealTo(machineJwk, utf8(JSON.stringify(plaintext)));
     const reply = await readAnswer(await post({ sealed: sealed.box } satisfies SealedBody));
@@ -154,23 +170,22 @@ async function pair(
       throw new FleetlinkError("envelope_required", "The machine answered a sealed redeem openly.");
     }
     const opened = await sealed.openReply(reply.sealed as unknown as SealedBody["sealed"]);
+    let parsed: unknown;
     try {
-      answer = JSON.parse(fromUtf8(opened));
+      parsed = JSON.parse(fromUtf8(opened));
     } catch {
       // Left undefined, so `readRedeemResponse` reports the coded failure.
     }
-  } else {
-    answer = await readAnswer(await post(request, { [HEADERS.dpop]: proof }));
-  }
-  const response = readRedeemResponse(answer);
+    return readRedeemResponse(parsed);
+  });
 
   return {
     v: PROTOCOL_VERSION,
     machine: { thumbprint: payload.machineThumbprint, jwk: machineJwk },
-    sessionId: response.sessionId,
-    accessToken: response.accessToken,
-    scopes: response.scopes,
-    expiresAt: response.expiresAt,
+    sessionId: answer.sessionId,
+    accessToken: answer.accessToken,
+    scopes: answer.scopes,
+    expiresAt: answer.expiresAt,
     endpoints: payload.endpoints,
     label: payload.label ?? null,
   };
@@ -179,7 +194,9 @@ async function pair(
 /**
  * Device side: resolves a route, reads the machine descriptor and checks its thumbprint against the
  * link (`machine_mismatch`), then redeems: a DPoP-signed JSON body on a private endpoint, a body
- * sealed to the machine key on one that needs the envelope.
+ * sealed to the machine key on one that needs the envelope. With `trace` it records `client.pair`
+ * and under it `route.probe`, `client.identity` and `client.redeem`; each request carries its
+ * span's `traceparent`, so the machine's spans continue the same trace.
  */
 export function redeemPairing(input: RedeemPairingInput): Promise<Credential> {
   return redeemWith(input, { sealTo });

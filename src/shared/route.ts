@@ -43,6 +43,8 @@ export interface ProbeOptions {
   /** Default 2500. */
   readonly timeoutMs?: number;
   readonly fetch?: typeof fetch;
+  /** Sent as `traceparent`, so the machine's descriptor span joins the caller's trace. */
+  readonly trace?: TraceContext;
 }
 
 /** A probe `GET`s the endpoint's descriptor. */

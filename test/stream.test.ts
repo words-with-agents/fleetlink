@@ -567,6 +567,41 @@ describe("machine endpoint sockets", () => {
     expect(spans.spans.map((span) => span.name)).toContain("handler.echo");
   });
 
+  it("sends a host's own code unchanged and puts it on the handler span", async () => {
+    const recorder = memoryRecorder();
+    const { client: open } = await start({
+      trace: recorder,
+      handlers: {
+        busy: () => {
+          throw new FleetlinkError("host:session_busy", "The session is busy.");
+        },
+        broken: () => {
+          throw new Error("/home/someone/secret");
+        },
+      },
+    });
+    const client = await open();
+    client.request("1", "busy");
+    expect((await client.response("1")).error).toEqual({
+      code: "host:session_busy",
+      message: "The session is busy.",
+      traceId: CLIENT_TRACE_ID,
+    });
+    expect(recorder.spans.find((span) => span.name === "handler.busy")?.code).toBe(
+      "host:session_busy",
+    );
+    client.request("2", "broken");
+    const broken = await client.response("2");
+    expect(broken.error).toEqual({
+      code: "handler_error",
+      message: "handler_error",
+      traceId: CLIENT_TRACE_ID,
+    });
+    expect(recorder.spans.find((span) => span.name === "handler.broken")?.code).toBe(
+      "handler_error",
+    );
+  });
+
   it("ends a hanging request at the machine deadline, a second before the client's timeout", async () => {
     const clock = fakeClock();
     const recorder = memoryRecorder();

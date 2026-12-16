@@ -22,6 +22,7 @@ import {
   type MachineEndpoint,
 } from "../src/stream/index.ts";
 import {
+  secretForms,
   startRecordingProxy,
   type Direction,
   type ProxyFault,
@@ -33,27 +34,9 @@ const REQUEST_MARKER = marker("request");
 const RESPONSE_MARKER = marker("response");
 const EVENT_MARKER = marker("event");
 
-/** The secret itself and the forms it could hide in: hex, URL encoding, base64 at any alignment. */
-function forms(secret: string): string[] {
-  const bytes = Buffer.from(secret);
-  const found = [
-    secret,
-    encodeURIComponent(secret),
-    bytes.toString("hex"),
-    bytes.toString("hex").toUpperCase(),
-  ];
-  for (let shift = 0; shift < 3; shift += 1) {
-    const base64 = Buffer.concat([Buffer.alloc(shift), bytes]).toString("base64");
-    // Skip the characters that mix in the prefix and the ones the padding can change.
-    const core = base64.slice(Math.ceil((shift * 8) / 6), -4);
-    found.push(core, core.replaceAll("+", "-").replaceAll("/", "_"));
-  }
-  return found;
-}
-
 function expectAbsent(recording: Buffer, secret: string) {
   const text = recording.toString("latin1");
-  for (const form of forms(secret)) expect(text.includes(form), `found ${form}`).toBe(false);
+  for (const form of secretForms(secret)) expect(text.includes(form), `found ${form}`).toBe(false);
 }
 
 async function until(check: () => boolean, what: string) {
@@ -215,13 +198,24 @@ describe("through a TLS-terminating third party", () => {
     ["reorder", "toClient", "envelope_replay"],
   ];
 
+  // Swapping a letter's case keeps the ciphertext valid base64url, so only the GCM tag can catch it;
+  // other bits can make an invalid character, which the frame check refuses first as `bad_frame`.
+  const letterPastMiddle = (payload: Buffer) => {
+    const text = payload.toString("latin1");
+    let index = Math.floor(text.length / 2);
+    while (!/[A-Za-z]/u.test(text[index]!)) index += 1;
+    return index;
+  };
+
   it.each(faults)(
     "a %s of a sealed frame %s ends the connection with %s",
     async (kind, direction, code) => {
       const connection = open();
       await connection.request("echo", { note: "warm up" });
       const closesBefore = proxy.closes.length;
-      proxy.fault({ kind, direction });
+      proxy.fault(
+        kind === "flip" ? { kind, direction, byte: letterPastMiddle, bit: 5 } : { kind, direction },
+      );
       // Two messages each way: a drop or reorder only shows when the next frame arrives.
       const calls = [
         connection.request("echo", { note: 1 }).catch(() => {}),

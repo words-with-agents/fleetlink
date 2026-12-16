@@ -38,13 +38,15 @@ interface CommandResult {
   readonly stderr: string;
 }
 
-async function run(
+function run(
   bin: string,
   args: readonly string[],
   timeoutMs: number,
   what: string,
 ): Promise<CommandResult> {
-  const { execFile } = await import("node:child_process");
+  // Not `import()`: a page imports this route to probe, and a bundler pulls in every module an
+  // `import()` names, even one only `publish` reaches.
+  const { execFile } = process.getBuiltinModule("node:child_process");
   return new Promise((resolve, reject) => {
     execFile(
       bin,

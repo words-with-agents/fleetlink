@@ -29,4 +29,5 @@ export {
   type TunnelAllocator,
   type TunnelAllocatorOptions,
 } from "./allocator.ts";
+export { fileTunnelStore, type FileTunnelStore } from "./file-store.ts";
 export type { TunnelAllocation, TunnelKey, TunnelStore } from "../shared/stores.ts";

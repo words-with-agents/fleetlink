@@ -1,4 +1,4 @@
-import type { ErrorCode } from "./errors.ts";
+import type { WireErrorCode } from "./errors.ts";
 
 /** Where a span ran. A request's trace holds one span per hop it crossed. */
 export type Hop =
@@ -20,8 +20,8 @@ export interface TraceContext {
   readonly sampled: boolean;
 }
 
-/** `ok`, or the code the span failed with. */
-export type SpanCode = "ok" | ErrorCode;
+/** `ok`, or the code the span failed with: the library's or a host's. */
+export type SpanCode = "ok" | WireErrorCode;
 
 /** A finished span. Recorders receive spans when they end, never before. */
 export interface Span {
@@ -31,6 +31,7 @@ export interface Span {
   readonly hop: Hop;
   /** Dotted and stable, e.g. `client.request`, `machine.ticket`, `handler.send`. */
   readonly name: string;
+  /** Epoch milliseconds with a sub-millisecond fraction, so siblings sort by start. */
   readonly startMs: number;
   readonly endMs: number;
   readonly code: SpanCode;

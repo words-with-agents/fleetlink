@@ -3,7 +3,10 @@ import {
   FleetlinkError,
   type Frame,
   errorStatus,
+  isErrorCode,
   isFrame,
+  isHostError,
+  isHostErrorCode,
   isLoopbackHost,
   machineDeadlineMs,
   parseFrame,
@@ -150,6 +153,43 @@ describe("errors", () => {
     expect(errorStatus("insufficient_scope")).toBe(403);
     expect(errorStatus("rate_limited")).toBe(429);
     expect(errorStatus("internal_error")).toBe(500);
+  });
+});
+
+describe("host error codes", () => {
+  it("accepts a host prefix and a short lowercase name, and nothing else", () => {
+    for (const code of ["host:session_busy", "host:a", "host:quota.exceeded-2"])
+      expect(isHostErrorCode(code), code).toBe(true);
+    for (const code of [
+      "host:",
+      "host:Busy",
+      "host:two words",
+      "busy",
+      "timeout",
+      `host:${"a".repeat(65)}`,
+    ])
+      expect(isHostErrorCode(code), code).toBe(false);
+    expect(isErrorCode("host:session_busy")).toBe(false);
+  });
+
+  it("keeps a host code through the wire form, and types it apart from the library's", () => {
+    const error = new FleetlinkError("host:session_busy", "The session is busy.");
+    const wire = error.toWire("t1");
+    expect(wire).toEqual({
+      code: "host:session_busy",
+      message: "The session is busy.",
+      traceId: "t1",
+    });
+    const back = FleetlinkError.fromWire(wire);
+    expect(isHostError(back, "host:session_busy")).toBe(true);
+    expect(isHostError(back, "host:other")).toBe(false);
+    expect(isHostError(new FleetlinkError("timeout"))).toBe(false);
+    if (isHostError(back)) {
+      const code: `host:${string}` = back.code;
+      expect(code).toBe("host:session_busy");
+    }
+    // @ts-expect-error: a code outside the library's union needs the host prefix.
+    expect(new FleetlinkError("session_busy").code).toBe("session_busy");
   });
 });
 

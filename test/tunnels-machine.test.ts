@@ -282,6 +282,22 @@ describe("superviseTunnel", () => {
     expect(JSON.stringify(spans)).not.toContain(token);
   });
 
+  it("rejects ready with tunnel_ready_timeout on its clock while cloudflared stays silent", async () => {
+    const fake = fakeCloudflared([{ lines: [] }]);
+    const clock = fakeClock();
+    const supervisor = supervise({ cloudflared: fake.bin, mode: quickOrigin, clock: clock.clock });
+    const ready = supervisor.ready({ timeoutMs: 15_000 }).catch((e: unknown) => e);
+    await waitFor(() => fake.runs().length === 1, "the process");
+    clock.advance(14_999);
+    clock.advance(1);
+    expect(await ready).toMatchObject({
+      code: "tunnel_ready_timeout",
+      message: "cloudflared did not connect within 15000 ms",
+    });
+    expect(supervisor.state).toBe("starting");
+    expect(clock.pending()).toBe(0);
+  });
+
   it("does not hand a quick tunnel the parent's TUNNEL_TOKEN", async () => {
     process.env.TUNNEL_TOKEN = "parent-token";
     try {
@@ -606,6 +622,42 @@ describe("tunnel routes", () => {
       },
     ]);
     await published.close();
+  });
+
+  it("follows a URL that changes while publish waits for reachability", async () => {
+    const fake = fakeCloudflared([
+      { lines: ["INF https://first-name-aaaa.trycloudflare.com", CONNECTED] },
+      { lines: ["INF https://second-name-bbbb.trycloudflare.com", CONNECTED] },
+    ]);
+    const probed: string[] = [];
+    const changes: RouteEndpoint[] = [];
+    const published = await quickTunnelRoute({
+      cloudflared: fake.bin,
+      backoff: quick,
+      probe: async (endpoint) => {
+        probed.push(endpoint.httpUrl);
+        if (endpoint.httpUrl.includes("second-name")) return reachable();
+        // The first name never resolves; cloudflared restarts at another one meanwhile.
+        if (probed.length === 1) fake.exit(0);
+        return { ok: false, code: "probe_failed", message: "no such host" };
+      },
+    }).publish!(origin, { onEndpoint: (endpoint) => changes.push(endpoint) });
+    expect(published.endpoint.httpUrl).toBe("https://second-name-bbbb.trycloudflare.com");
+    expect(probed[0]).toBe("https://first-name-aaaa.trycloudflare.com");
+    expect(probed.at(-1)).toBe("https://second-name-bbbb.trycloudflare.com");
+    expect(changes).toEqual([]);
+    await published.close();
+  });
+
+  it("rejects publish with tunnel_ready_timeout when cloudflared stays silent, and stops it", async () => {
+    const fake = fakeCloudflared([{ lines: [] }]);
+    const route = quickTunnelRoute({
+      cloudflared: fake.bin,
+      connectTimeoutMs: 200,
+      probe: reachable,
+    });
+    await expect(route.publish!(origin)).rejects.toMatchObject({ code: "tunnel_ready_timeout" });
+    await waitFor(() => !alive(fake.runs()[0]!.pid), "the process to stop");
   });
 
   it("resolves the binary through a function", async () => {

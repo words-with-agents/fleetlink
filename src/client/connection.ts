@@ -87,7 +87,7 @@ interface Live {
 interface Subscription {
   readonly topic: string;
   readonly listeners: Set<(message: StreamMessage) => void>;
-  /** Last seq delivered, or the caller's `from`; null until a snapshot. */
+  /** Last seq delivered, or the seq of the caller's cursor; null until a snapshot. */
   cursor: number | null;
   /** The `hello.epoch` the cursor was delivered under. */
   epoch: string | undefined;
@@ -342,8 +342,8 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
       subscription = {
         topic,
         listeners: new Set(),
-        cursor: subscribeOptions.from ?? null,
-        epoch: subscribeOptions.epoch,
+        cursor: subscribeOptions.cursor?.seq ?? null,
+        epoch: subscribeOptions.cursor?.epoch,
         liveOn: null,
         subscribing: Promise.resolve(),
       };
