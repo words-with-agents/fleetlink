@@ -60,6 +60,13 @@ export interface PairingStore {
   }>;
   /** Marks the grant or session with this id revoked. Returns which it was, or null if neither. */
   revoke(id: string, now: number): Promise<"grant" | "session" | null>;
+  /**
+   * The replay store for proofs that mint tickets: keeps `key` until `expiresAt` and returns false
+   * when it was already there at `now`. Atomic, and resolves only once a restart would remember
+   * the key, so a captured proof cannot mint a ticket again after the machine restarts. Forgets
+   * keys once `expiresAt` passes.
+   */
+  rememberProof(key: string, expiresAt: number, now: number): Promise<boolean>;
 }
 
 /** Remembers proof ids until they can no longer pass the time window. Default: `memoryReplayStore()` from `fleetlink/identity`. */

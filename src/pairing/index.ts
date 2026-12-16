@@ -28,7 +28,10 @@ export interface PairingAuthorityOptions {
   readonly machineKey: KeyPair;
   /** Default `memoryPairingStore()`. */
   readonly store?: PairingStore;
-  /** Default `createReplayGuard()` over a memory store. */
+  /**
+   * Guards both redeem and ticket proofs when given. Default: a memory guard for redeem proofs and
+   * one over `store.rememberProof` for ticket proofs, so those stay spent across a restart.
+   */
   readonly replay?: ReplayGuard;
   readonly clock?: Clock;
   /** Default `DEFAULTS.sessionTtlSeconds` (30 days). */

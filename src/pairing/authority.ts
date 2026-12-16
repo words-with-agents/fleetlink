@@ -9,7 +9,12 @@ import { FleetlinkError, isFleetlinkError } from "../shared/errors.ts";
 import type { SessionRecord } from "../shared/stores.ts";
 import type { TraceContext } from "../shared/trace.ts";
 import { DEFAULTS, HEADERS } from "../shared/wire.ts";
-import { createReplayGuard, verifyProof, type VerifyProofInput } from "../identity/index.ts";
+import {
+  createReplayGuard,
+  verifyProof,
+  type ReplayGuard,
+  type VerifyProofInput,
+} from "../identity/index.ts";
 import { startSpan } from "../trace/index.ts";
 import type {
   AuthenticatedSession,
@@ -49,7 +54,16 @@ export async function createPairingAuthority(
   const { machineKey } = options;
   const clock = options.clock ?? systemClock;
   const store = options.store ?? memoryPairingStore();
-  const replay = options.replay ?? createReplayGuard({ clock });
+  // A ticket request's proof stays spent across a restart, so the store keeps it. A redeem proof
+  // replayed after a restart finds its grant consumed, or binds a session to a key the replayer
+  // lacks, so memory is enough there and a flood of redeem attempts never touches the store.
+  const redeemReplay = options.replay ?? createReplayGuard({ clock });
+  const ticketReplay =
+    options.replay ??
+    createReplayGuard({
+      clock,
+      store: { remember: (key, expiresAt) => store.rememberProof(key, expiresAt, clock.now()) },
+    });
   const sessionTtlMs = (options.sessionTtlSeconds ?? DEFAULTS.sessionTtlSeconds) * 1000;
   const ticketTtlMs = (options.ticketTtlSeconds ?? DEFAULTS.ticketTtlSeconds) * 1000;
   const revokeListeners = new Set<(event: RevokeEvent) => void>();
@@ -72,7 +86,7 @@ export async function createPairingAuthority(
   }
 
   /** Verifies a proof and remembers its `jti`; returns the proof key's thumbprint. */
-  async function checkProof(input: VerifyProofInput): Promise<string> {
+  async function checkProof(input: VerifyProofInput, replay: ReplayGuard): Promise<string> {
     const result = await verifyProof({ ...input, now: clock.now() });
     if (!result.ok) throw new FleetlinkError(result.code, result.reason);
     if (!(await replay.check(result))) {
@@ -134,12 +148,15 @@ export async function createPairingAuthority(
       return traced("machine.pairing.redeem", input.trace, async (annotate) => {
         // The proof is checked and its `jti` spent before the grant, so a bad or replayed proof
         // never burns the grant a legitimate device is about to redeem.
-        const thumbprint = await checkProof({
-          proof: input.proof,
-          method: input.method,
-          url: input.url,
-          ...(input.acceptedOrigins ? { acceptedOrigins: input.acceptedOrigins } : {}),
-        });
+        const thumbprint = await checkProof(
+          {
+            proof: input.proof,
+            method: input.method,
+            url: input.url,
+            ...(input.acceptedOrigins ? { acceptedOrigins: input.acceptedOrigins } : {}),
+          },
+          redeemReplay,
+        );
         const now = clock.now();
         const grant = await store.consumeGrant(await sha256Base64Url(input.secret), now);
         // Unknown, used, expired and revoked look the same, so a caller learns nothing about which.
@@ -180,14 +197,19 @@ export async function createPairingAuthority(
         if (!record) throw new FleetlinkError("session_invalid", "Unknown access token.");
         annotate({ session: record.id });
         // Key binding first: only the holder of the session's key learns whether it still holds.
-        await checkProof({
-          proof: request.headers.get(HEADERS.dpop),
-          method: request.method,
-          url: request.url,
-          expectedThumbprint: record.thumbprint,
-          accessToken: token,
-          ...(authOptions.acceptedOrigins ? { acceptedOrigins: authOptions.acceptedOrigins } : {}),
-        });
+        await checkProof(
+          {
+            proof: request.headers.get(HEADERS.dpop),
+            method: request.method,
+            url: request.url,
+            expectedThumbprint: record.thumbprint,
+            accessToken: token,
+            ...(authOptions.acceptedOrigins
+              ? { acceptedOrigins: authOptions.acceptedOrigins }
+              : {}),
+          },
+          ticketReplay,
+        );
         const session = live(record);
         await store.touchSession(record.id, clock.now());
         return session;

@@ -1,6 +1,6 @@
 // The file-backed pairing store and machine key: single-use consumes under concurrency, files only
 // the owner can read holding hashes only, and a device that stays paired across a machine restart.
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
@@ -113,6 +113,18 @@ describe("filePairingStore", () => {
     await expect(second.authority.checkSession(session.sessionId)).rejects.toMatchObject({
       code: "session_revoked",
     });
+  });
+
+  it("loads a file written before proofs were kept, and keeps only proofs inside their window", async () => {
+    const path = join(await folder(), "pairing.json");
+    await writeFile(path, JSON.stringify({ grants: [], sessions: [] }), { mode: 0o600 });
+    const store = await filePairingStore(path);
+    expect(await store.rememberProof("a", 2_000, 1_000)).toBe(true);
+    expect(await store.rememberProof("a", 2_000, 1_500)).toBe(false);
+    const reloaded = await filePairingStore(path);
+    expect(await reloaded.rememberProof("a", 2_000, 1_900)).toBe(false);
+    expect(await reloaded.rememberProof("b", 9_000, 2_000)).toBe(true);
+    expect(JSON.parse(await readFile(path, "utf8")).proofs).toEqual({ b: 9_000 });
   });
 });
 

@@ -3,7 +3,7 @@
 import type { KeyPair, PrivateJwk } from "../shared/keys.ts";
 import type { PairingStore } from "../shared/stores.ts";
 import { createKeyPair, exportKeyPair, importKeyPair } from "../identity/index.ts";
-import { memoryPairingStore, type PairingRecords } from "./store.ts";
+import { memoryPairingRecords, type PairingRecords } from "./store.ts";
 
 /** Reads a JSON file, or null when there is none yet. */
 async function readJson<T>(path: string): Promise<T | null> {
@@ -30,20 +30,23 @@ async function writeJson(path: string, value: unknown): Promise<void> {
 }
 
 /**
- * A `PairingStore` that keeps grants and sessions in a JSON file at `path`, so a device stays paired
- * across machine restarts. It holds hashes only, as every store does. Tickets live seconds and stay
- * in memory. Each change is made in memory first, which keeps consumes single-use under concurrency,
+ * A `PairingStore` that keeps grants, sessions and the ticket requests' proofs still inside their
+ * time window in a JSON file at `path`, so a device stays paired across machine restarts and a
+ * captured proof stays spent. It holds hashes only, as every store does. Tickets live seconds and
+ * stay in memory. Each change is made in memory first, which keeps consumes single-use under concurrency,
  * and resolves once a write that started after it has finished. One process per file.
  */
 export async function filePairingStore(path: string): Promise<PairingStore> {
-  const memory = memoryPairingStore((await readJson<PairingRecords>(path)) ?? undefined);
+  const { store: memory, records } = memoryPairingRecords(
+    (await readJson<PairingRecords>(path)) ?? undefined,
+  );
   let running: Promise<unknown> = Promise.resolve();
   let queued: Promise<void> | null = null;
   // Changes that land while a write runs share the next one.
   const save = (): Promise<void> => {
     queued ??= running.then(async () => {
       queued = null;
-      await writeJson(path, await memory.list());
+      await writeJson(path, records());
     });
     // A failed write rejects the changes that waited on it; the next change still gets its own.
     running = queued.catch(() => {});
@@ -62,6 +65,11 @@ export async function filePairingStore(path: string): Promise<PairingStore> {
     putSession: (session) => persist(memory.putSession(session)),
     touchSession: (id, now) => persist(memory.touchSession(id, now)),
     revoke: (id, now) => persist(memory.revoke(id, now)),
+    async rememberProof(key, expiresAt, now) {
+      const fresh = await memory.rememberProof(key, expiresAt, now);
+      if (fresh) await save();
+      return fresh;
+    },
   };
 }
 
