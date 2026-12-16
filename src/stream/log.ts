@@ -4,7 +4,7 @@ import { type Clock, systemClock } from "../shared/clock.ts";
 import { randomToken } from "../shared/encoding.ts";
 import type { TraceContext } from "../shared/trace.ts";
 import { DEFAULTS } from "../shared/wire.ts";
-import { formatTraceparent } from "./spans.ts";
+import { formatTraceparent } from "../trace/index.ts";
 
 /** An event as the log holds it. */
 export interface LoggedEvent {

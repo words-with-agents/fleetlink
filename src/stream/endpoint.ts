@@ -10,7 +10,7 @@ import type { WebSocketLike } from "../shared/socket.ts";
 import { DEFAULTS, HEADERS, PATHS, TICKET_QUERY_PARAM, type Exposure } from "../shared/wire.ts";
 import { openConnection, type Connection, type ConnectionDeps } from "./connection.ts";
 import { createHttpHandler } from "./http.ts";
-import { parseTraceparent, startSpan } from "./spans.ts";
+import { parseTraceparent, startSpan } from "../trace/index.ts";
 import type {
   ListenOptions,
   MachineEndpoint,
@@ -97,7 +97,8 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
   };
 
   const connectSpanFor = (traceparent: string | null | undefined, exposure: Exposure) =>
-    startSpan(recorder, clock, {
+    startSpan(recorder, {
+      clock,
       parent: parseTraceparent(traceparent),
       hop: "machine",
       name: "machine.connect",

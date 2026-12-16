@@ -20,10 +20,12 @@ export {
 } from "./machine.ts";
 export {
   type CloudflareConfig,
+  type CloudflareRetryOptions,
   createTunnelAllocator,
   memoryTunnelStore,
   type ProvisionedTunnel,
   type ProvisionInput,
+  type TeardownInput,
   type TunnelAllocator,
   type TunnelAllocatorOptions,
 } from "./allocator.ts";

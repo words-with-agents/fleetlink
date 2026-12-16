@@ -1,7 +1,7 @@
 import { FleetlinkError } from "../shared/errors.ts";
 import type { ProbeResult, Route, RouteEndpoint } from "../shared/route.ts";
-import { randomHex } from "../shared/hex.ts";
-import type { Span, SpanRecorder, TraceContext } from "../shared/trace.ts";
+import type { SpanRecorder, TraceContext } from "../shared/trace.ts";
+import { newTrace, startSpan } from "../trace/index.ts";
 
 export interface ResolveRouteOptions {
   readonly routes: readonly Route[];
@@ -22,33 +22,6 @@ export interface ResolvedRoute {
   readonly latencyMs: number;
 }
 
-function record(
-  recorder: SpanRecorder | undefined,
-  parent: TraceContext | undefined,
-  traceId: string,
-  endpoint: RouteEndpoint,
-  startMs: number,
-  result: ProbeResult,
-): void {
-  if (!recorder) return;
-  const span: Span = {
-    traceId,
-    spanId: randomHex(8),
-    parentId: parent?.spanId ?? null,
-    hop: "route",
-    name: "route.probe",
-    startMs,
-    endMs: Date.now(),
-    code: result.ok ? "ok" : result.code,
-    attributes: { route: endpoint.route, url: endpoint.httpUrl },
-  };
-  try {
-    recorder.record(span);
-  } catch {
-    // A recorder that throws must not change which route wins.
-  }
-}
-
 /**
  * Probes endpoints in preference order, all at once, and returns the most preferred one that
  * answered. Rejects with `no_route`, carrying each probe's code in its message, when none did.
@@ -66,7 +39,7 @@ export async function resolveRoute(
     .map((endpoint, position) => ({ endpoint, position }))
     .toSorted((a, b) => rank(a.endpoint) - rank(b.endpoint) || a.position - b.position)
     .map(({ endpoint }) => endpoint);
-  const traceId = options.parentTrace?.traceId ?? randomHex(16);
+  const parent = options.parentTrace ?? newTrace();
 
   const probes = ordered.map(async (endpoint) => {
     const route = options.routes.find((candidate) => candidate.id === endpoint.route);
@@ -81,14 +54,19 @@ export async function resolveRoute(
         } satisfies ProbeResult,
       };
     }
-    const startMs = Date.now();
+    const span = startSpan(options.trace, {
+      parent,
+      hop: "route",
+      name: "route.probe",
+      attributes: { route: endpoint.route, url: endpoint.httpUrl },
+    });
     const result = await route.probe(endpoint, {
       signal: options.signal,
       machineThumbprint: options.machineThumbprint,
       timeoutMs: options.timeoutMs,
       fetch: options.fetch,
     });
-    record(options.trace, options.parentTrace, traceId, endpoint, startMs, result);
+    span.end(result.ok ? "ok" : result.code);
     return { route, endpoint, result };
   });
 

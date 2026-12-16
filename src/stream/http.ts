@@ -25,7 +25,7 @@ import {
 } from "../shared/wire.ts";
 import { openSealed } from "../envelope/index.ts";
 import type { PairingAuthority, RedeemResult } from "../pairing/index.ts";
-import { parseTraceparent, startSpan } from "./spans.ts";
+import { parseTraceparent, startSpan } from "../trace/index.ts";
 
 export interface HttpDeps {
   readonly pairing: PairingAuthority;
@@ -182,7 +182,8 @@ export function createHttpHandler(deps: HttpDeps) {
             : request.method === "POST" && path === PATHS.ticket && exposure === "private"
               ? "ticket"
               : "not_found";
-    const span = startSpan(deps.recorder, deps.clock, {
+    const span = startSpan(deps.recorder, {
+      clock: deps.clock,
       parent: parseTraceparent(request.headers.get(HEADERS.traceparent)),
       hop: "machine",
       name: `machine.${route}`,

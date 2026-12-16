@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vite-plus/test";
 import type { Clock } from "../src/shared/clock.ts";
 import { FleetlinkError } from "../src/shared/errors.ts";
+import type { RouteEndpoint } from "../src/shared/route.ts";
 import type { Span, SpanRecorder } from "../src/shared/trace.ts";
 import { PROTOCOL_VERSION, type MachineDescriptor } from "../src/shared/wire.ts";
 import {
@@ -578,6 +579,31 @@ describe("tunnel routes", () => {
     await published.close();
     await published.close();
     expect(alive(pid)).toBe(false);
+  });
+
+  it("reports the quick tunnel's new endpoint when cloudflared restarts at another URL", async () => {
+    const fake = fakeCloudflared([
+      { lines: ["INF https://first-name-aaaa.trycloudflare.com", CONNECTED] },
+      { lines: ["INF https://second-name-bbbb.trycloudflare.com", CONNECTED] },
+    ]);
+    const changes: RouteEndpoint[] = [];
+    const published = await quickTunnelRoute({ cloudflared: fake.bin, backoff: quick }).publish!(
+      origin,
+      { onEndpoint: (endpoint) => changes.push(endpoint) },
+    );
+    expect(published.endpoint.httpUrl).toBe("https://first-name-aaaa.trycloudflare.com");
+    expect(changes).toEqual([]);
+    fake.exit(0);
+    await waitFor(() => changes.length === 1, "the new endpoint");
+    expect(changes).toEqual([
+      {
+        route: "quick-tunnel",
+        httpUrl: "https://second-name-bbbb.trycloudflare.com",
+        wsUrl: "wss://second-name-bbbb.trycloudflare.com/fleetlink/ws",
+        needsEnvelope: true,
+      },
+    ]);
+    await published.close();
   });
 
   it("resolves the binary through a function", async () => {
