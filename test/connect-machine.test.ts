@@ -194,25 +194,42 @@ describe("cursors across a machine restart", () => {
     for (const n of [1, 2, 3, 4, 5]) second.log.append("chat", { n });
     const after = open(device, { endpoints: [two.endpoint] });
     const messages: StreamMessage[] = [];
-    after.subscribe("chat", (message) => messages.push(message), {
-      from: saved.seq,
-      epoch: saved.epoch,
-    });
+    after.subscribe("chat", (message) => messages.push(message), { cursor: saved });
     await until(() => messages.some((m) => m.kind === "snapshot"), "second snapshot");
     expect(messages.map((m) => m.kind)).toEqual(["gap", "snapshot"]);
     expect(messages[1]).toMatchObject({ kind: "snapshot", seq: 5 });
     expect(after.cursor("chat")).toEqual({ seq: 5, epoch: second.log.epoch });
   });
 
-  it("treats a non-zero cursor without an epoch as a gap", async () => {
+  it("resumes from the cursor it handed out, and its types refuse any other shape", async () => {
     const pairing = await authority();
     const box = await machine(pairing);
     const { endpoint } = await box.publish();
     for (const n of [1, 2, 3, 4]) box.log.append("chat", { n });
     const connection = open(await pair(pairing, [endpoint]));
-    const messages: StreamMessage[] = [];
-    connection.subscribe("chat", (message) => messages.push(message), { from: 2 });
-    await until(() => messages.some((m) => m.kind === "snapshot"), "snapshot");
-    expect(messages.map((m) => m.kind)).toEqual(["gap", "snapshot"]);
+    const first: StreamMessage[] = [];
+    const stop = connection.subscribe("chat", (message) => first.push(message));
+    await until(() => first.some((m) => m.kind === "snapshot"), "snapshot");
+    const cursor = connection.cursor("chat");
+    stop();
+    for (const n of [5, 6]) box.log.append("chat", { n });
+    const resumed: StreamMessage[] = [];
+    connection.subscribe("chat", (message) => resumed.push(message), { cursor });
+    await until(() => resumed.length === 2, "the replay");
+    expect(resumed.map((m) => [m.kind, "seq" in m ? m.seq : null])).toEqual([
+      ["event", 5],
+      ["event", 6],
+    ]);
+
+    // Never called: the shapes that used to fall silently to a snapshot do not compile.
+    const refused = (listener: (message: StreamMessage) => void) => {
+      // @ts-expect-error: a seq is a cursor's field, not `from`.
+      connection.subscribe("chat", listener, { from: 4, epoch: box.log.epoch });
+      // @ts-expect-error: the cursor goes in `{ cursor }`.
+      connection.subscribe("chat", listener, cursor!);
+      // @ts-expect-error: a cursor needs its epoch.
+      connection.subscribe("chat", listener, { cursor: { seq: 4 } });
+    };
+    expect(typeof refused).toBe("function");
   });
 });

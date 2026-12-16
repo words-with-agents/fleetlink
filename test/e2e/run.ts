@@ -268,8 +268,7 @@ async function runRoute(id: string, adapter: RouteAdapter): Promise<void> {
       for (let n = 0; n < 60; n++) machine.log.append("burst", { n });
       const burst: StreamMessage[] = [];
       client.connection.subscribe("burst", (message) => burst.push(message), {
-        from: 1,
-        epoch: machine.log.epoch,
+        cursor: { seq: 1, epoch: machine.log.epoch },
       });
       await until(() => burst.some((m) => m.kind === "snapshot"), "the snapshot");
       const kinds = burst.map((m) => m.kind).join(",");
@@ -292,10 +291,7 @@ async function runRoute(id: string, adapter: RouteAdapter): Promise<void> {
         assert(machine.pairing.machineThumbprint === thumbprint, "the machine key changed");
         client = open(device, route);
         const chat: StreamMessage[] = [];
-        client.connection.subscribe("chat", (message) => chat.push(message), {
-          from: saved.seq,
-          epoch: saved.epoch,
-        });
+        client.connection.subscribe("chat", (message) => chat.push(message), { cursor: saved });
         await until(() => chat.some((m) => m.kind === "snapshot"), "the snapshot after restart");
         const kinds = chat.map((m) => m.kind).join(",");
         assert(kinds === "gap,snapshot", `got ${kinds}`);
