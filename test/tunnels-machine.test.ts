@@ -562,10 +562,11 @@ describe("superviseTunnel", () => {
 describe("tunnel routes", () => {
   const origin = { host: "127.0.0.1", port: 4555 };
   const quick = { initialMs: 1, maxMs: 2, jitter: 0 };
+  const reachable = async () => ({ ok: true as const, latencyMs: 0, descriptor });
 
   it("publishes a quick tunnel, names https and wss, and closes the process", async () => {
     const fake = fakeCloudflared([{ lines: [...QUICK_LINES, CONNECTED] }]);
-    const route = quickTunnelRoute({ cloudflared: fake.bin, backoff: quick });
+    const route = quickTunnelRoute({ cloudflared: fake.bin, backoff: quick, probe: reachable });
     expect(route.id).toBe("quick-tunnel");
     expect(route.needsEnvelope).toBe(true);
     const published = await route.publish!(origin);
@@ -587,10 +588,11 @@ describe("tunnel routes", () => {
       { lines: ["INF https://second-name-bbbb.trycloudflare.com", CONNECTED] },
     ]);
     const changes: RouteEndpoint[] = [];
-    const published = await quickTunnelRoute({ cloudflared: fake.bin, backoff: quick }).publish!(
-      origin,
-      { onEndpoint: (endpoint) => changes.push(endpoint) },
-    );
+    const published = await quickTunnelRoute({
+      cloudflared: fake.bin,
+      backoff: quick,
+      probe: reachable,
+    }).publish!(origin, { onEndpoint: (endpoint) => changes.push(endpoint) });
     expect(published.endpoint.httpUrl).toBe("https://first-name-aaaa.trycloudflare.com");
     expect(changes).toEqual([]);
     fake.exit(0);
@@ -610,6 +612,7 @@ describe("tunnel routes", () => {
     const fake = fakeCloudflared([{ lines: [...QUICK_LINES, CONNECTED] }]);
     const published = await quickTunnelRoute({
       cloudflared: () => Promise.resolve(fake.bin),
+      probe: reachable,
     }).publish!(origin);
     expect(published.endpoint.needsEnvelope).toBe(true);
     await published.close();
@@ -639,6 +642,46 @@ describe("tunnel routes", () => {
     expect(fake.runs().every((run) => !alive(run.pid))).toBe(true);
   });
 
+  it("resolves publish only once its own public endpoint answers the probe", async () => {
+    const fake = fakeCloudflared([{ lines: [...QUICK_LINES, CONNECTED] }]);
+    const probed: RouteEndpoint[] = [];
+    let answer!: (result: Awaited<ReturnType<typeof reachable>>) => void;
+    const pending = quickTunnelRoute({
+      cloudflared: fake.bin,
+      probe: (endpoint) => {
+        probed.push(endpoint);
+        return new Promise((resolve) => (answer = resolve));
+      },
+    }).publish!(origin);
+    let settled = false;
+    void pending.then(() => (settled = true));
+    await waitFor(() => probed.length === 1, "the probe");
+    expect(probed[0]!.httpUrl).toBe("https://calm-river-demo-test.trycloudflare.com");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(settled).toBe(false);
+    answer(await reachable());
+    const published = await pending;
+    await published.close();
+  });
+
+  it("rejects publish with route_publish_failed when the endpoint never answers, and stops the process", async () => {
+    const fake = fakeCloudflared([{ lines: [...QUICK_LINES, CONNECTED] }]);
+    let attempts = 0;
+    const route = quickTunnelRoute({
+      cloudflared: fake.bin,
+      readyTimeoutMs: 50,
+      probe: async () => {
+        attempts += 1;
+        return { ok: false, code: "envelope_required", message: "private listener" };
+      },
+    });
+    const error = await route.publish!(origin).catch((reason: unknown) => reason);
+    expect(error).toMatchObject({ code: "route_publish_failed" });
+    expect(String(error)).toContain("envelope_required");
+    expect(attempts).toBe(1);
+    await waitFor(() => !alive(fake.runs()[0]!.pid), "the process to stop");
+  });
+
   it("honours the publish signal and stops the process", async () => {
     const fake = fakeCloudflared([{ lines: ["INF waiting"] }]);
     const controller = new AbortController();
@@ -659,6 +702,7 @@ describe("tunnel routes", () => {
       connectorToken: "managed-token-1",
       origin,
       backoff: quick,
+      probe: reachable,
     });
     expect(route.id).toBe("managed-tunnel");
     expect(route.needsEnvelope).toBe(true);
