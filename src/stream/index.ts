@@ -3,6 +3,7 @@
 // endpoint speaks RFC 6455 over `node:http` upgrades itself; elsewhere the host hands it a socket.
 // Only `listen` loads `node:http`, through a dynamic import, so browsers can import this entry.
 export {
+  browserWakeups,
   connect,
   type BackoffOptions,
   type Connection,
@@ -12,6 +13,7 @@ export {
   type RequestOptions,
   type StreamMessage,
   type SubscribeOptions,
+  type WakeupSource,
 } from "../client/index.ts";
 export {
   BUILT_IN_METHODS,
