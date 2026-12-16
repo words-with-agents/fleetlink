@@ -16,7 +16,14 @@ import {
 import type { RouteEndpoint } from "../shared/route.ts";
 import type { WebSocketConstructor, WebSocketLike } from "../shared/socket.ts";
 import type { ActiveSpan, TraceContext } from "../shared/trace.ts";
-import { DEFAULTS, HEADERS, PATHS, TICKET_QUERY_PARAM, type ErrorBody } from "../shared/wire.ts";
+import {
+  DEFAULTS,
+  HEADERS,
+  PATHS,
+  TICKET_QUERY_PARAM,
+  TRACEPARENT_QUERY_PARAM,
+  type ErrorBody,
+} from "../shared/wire.ts";
 import { openChannel, type Channel, type OpenChannelInput } from "../envelope/index.ts";
 import { createProof } from "../identity/index.ts";
 import { resolveRoute } from "../routes/resolve.ts";
@@ -594,12 +601,14 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
       status = { ...status, route: endpoint };
       connectSpan.annotate({ route: endpoint.route });
 
-      const url = endpoint.needsEnvelope
-        ? endpoint.wsUrl
-        : `${endpoint.wsUrl}?${TICKET_QUERY_PARAM}=${encodeURIComponent(
-            await guard(fetchTicket(endpoint, connectSpan, abort.signal)),
-          )}`;
-      const opened = new Socket(url);
+      const url = new URL(endpoint.wsUrl);
+      if (!endpoint.needsEnvelope)
+        url.searchParams.set(
+          TICKET_QUERY_PARAM,
+          await guard(fetchTicket(endpoint, connectSpan, abort.signal)),
+        );
+      url.searchParams.set(TRACEPARENT_QUERY_PARAM, formatTraceparent(connectSpan.context));
+      const opened = new Socket(url.toString());
       socket = opened;
       const plain = endpoint.needsEnvelope ? null : plainTransport(opened);
       let onClose = (code: number, reason: string) => abort.abort(closeError(code, reason));

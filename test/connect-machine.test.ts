@@ -120,4 +120,19 @@ describe("traces across the socket", () => {
     expect(event).toMatchObject({ kind: "event", data: { text: "hi" } });
     expect(event?.kind === "event" && event.trace?.traceId).toBe(parent.traceId);
   });
+
+  it("parents the machine's connect span on the device's connect span", async () => {
+    const pairing = await authority();
+    const box = await machine(pairing);
+    const { endpoint } = await box.publish();
+    const device = memoryRecorder();
+    const connection = open(await pair(pairing, [endpoint]), { trace: device });
+    await until(() => connection.state === "open", "open");
+    const clientConnect = device.spans.find((span) => span.name === "client.connect");
+    connection.close();
+    await until(() => box.recorder.spans.some((s) => s.name === "machine.connect"), "connect span");
+    const machineConnect = box.recorder.spans.find((span) => span.name === "machine.connect");
+    expect(machineConnect?.traceId).toBe(clientConnect?.traceId);
+    expect(machineConnect?.parentId).toBe(clientConnect?.spanId);
+  });
 });

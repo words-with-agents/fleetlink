@@ -7,7 +7,14 @@ import { FleetlinkError } from "../shared/errors.ts";
 import { BUILT_IN_METHODS, CLOSE_CODES } from "../shared/frames.ts";
 import { isLoopbackHost } from "../shared/route.ts";
 import type { WebSocketLike } from "../shared/socket.ts";
-import { DEFAULTS, HEADERS, PATHS, TICKET_QUERY_PARAM, type Exposure } from "../shared/wire.ts";
+import {
+  DEFAULTS,
+  HEADERS,
+  PATHS,
+  TICKET_QUERY_PARAM,
+  TRACEPARENT_QUERY_PARAM,
+  type Exposure,
+} from "../shared/wire.ts";
 import { openConnection, type Connection, type ConnectionDeps } from "./connection.ts";
 import { createHttpHandler } from "./http.ts";
 import { parseTraceparent, startSpan } from "../trace/index.ts";
@@ -96,10 +103,10 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
     owned?.add(connection);
   };
 
-  const connectSpanFor = (traceparent: string | null | undefined, exposure: Exposure) =>
+  const connectSpanFor = (header: string | null | undefined, url: URL, exposure: Exposure) =>
     startSpan(recorder, {
       clock,
-      parent: parseTraceparent(traceparent),
+      parent: parseTraceparent(header ?? url.searchParams.get(TRACEPARENT_QUERY_PARAM)),
       hop: "machine",
       name: "machine.connect",
       attributes: { exposure },
@@ -118,7 +125,11 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
       return;
     }
     const traceparent = request.headers[HEADERS.traceparent];
-    const span = connectSpanFor(typeof traceparent === "string" ? traceparent : null, exposure);
+    const span = connectSpanFor(
+      typeof traceparent === "string" ? traceparent : null,
+      url,
+      exposure,
+    );
     const traceHeader = { [HEADERS.traceId]: span.context.traceId };
     const refuse = (status: number, code: "invalid_request" | "origin_not_allowed") => {
       span.end(code);
@@ -147,13 +158,14 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
 
   const acceptSocket = (socket: WebSocketLike, request: Request, serveOptions?: ServeOptions) => {
     const exposure = serveOptions?.exposure ?? "private";
-    const span = connectSpanFor(request.headers.get(HEADERS.traceparent), exposure);
+    const url = new URL(request.url);
+    const span = connectSpanFor(request.headers.get(HEADERS.traceparent), url, exposure);
     if (!originAllowed(request.headers.get("origin"))) {
       span.end("origin_not_allowed");
       socket.close(CLOSE_CODES.unauthorized, "origin_not_allowed");
       return;
     }
-    serve(socket, new URL(request.url), exposure, span);
+    serve(socket, url, exposure, span);
   };
 
   const listen = async (listenOptions: ListenOptions = {}): Promise<MachineListener> => {

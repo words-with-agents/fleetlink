@@ -62,7 +62,7 @@ Paths resolve against `httpUrl`. Bodies are JSON. Every non-2xx answer is `Error
 | `POST /fleetlink/redeem`     | private  | `dpop: <proof>`                         | `RedeemRequest { secret, label? }`                 | `RedeemResponse`                      |
 | `POST /fleetlink/redeem`     | public   | proof inside the box                    | `SealedBody { sealed }` of `SealedRedeemPlaintext` | `SealedBody`, sealed `RedeemResponse` |
 | `POST /fleetlink/ticket`     | private  | `authorization: DPoP <token>`, `dpop`   | none                                               | `TicketResponse`                      |
-| `GET /fleetlink/ws`          | both     | `?ticket=` (private), envelope (public) | upgrade                                            | 101                                   |
+| `GET /fleetlink/ws`          | both     | `?ticket=` (private), envelope (public) | upgrade, `?traceparent=`                           | 101                                   |
 | `OPTIONS *`                  | both     | none                                    | CORS preflight                                     | 204                                   |
 
 Bodies:
@@ -79,13 +79,15 @@ Redeem is rate-limited to 10 calls per client address per 60 s (`rate_limited`, 
 
 ### Headers
 
-| Header                 | Direction | Value                                                          |
-| ---------------------- | --------- | -------------------------------------------------------------- |
-| `authorization`        | request   | `DPoP <accessToken>`                                           |
-| `dpop`                 | request   | DPoP proof JWT                                                 |
-| `traceparent`          | request   | W3C `00-<32 hex>-<16 hex>-<2 hex>`, the device's span          |
-| `x-fleetlink-trace-id` | response  | the trace the machine recorded the request under, every answer |
-| `www-authenticate`     | response  | `DPoP error="<code>"` on 401                                   |
+| Header          | Direction | Value                                                 |
+| --------------- | --------- | ----------------------------------------------------- |
+| `authorization` | request   | `DPoP <accessToken>`                                  |
+| `dpop`          | request   | DPoP proof JWT                                        |
+| `traceparent`   | request   | W3C `00-<32 hex>-<16 hex>-<2 hex>`, the device's span |
+
+Neither browsers nor Node's `WebSocket` can set headers on an upgrade, so the device sends its connect span as `?traceparent=` on `/fleetlink/ws`. A `traceparent` header, when present, wins.
+| `x-fleetlink-trace-id` | response | the trace the machine recorded the request under, every answer |
+| `www-authenticate` | response | `DPoP error="<code>"` on 401 |
 
 ### DPoP proofs (RFC 9449)
 
@@ -192,7 +194,7 @@ A frame that fails to open closes the socket with 4400 and the channel refuses e
 
 ## Tracing
 
-Every hop (`client`, `route`, `machine`, `handler`) records spans under one trace id. HTTP carries the parent in `traceparent`; frames carry it in `trace`. The machine answers every HTTP call with `x-fleetlink-trace-id` and puts `traceId` in every error, so a person can quote it and `trace.get` returns the machine's spans.
+Every hop (`client`, `route`, `machine`, `handler`) records spans under one trace id. HTTP carries the parent in `traceparent` (the socket upgrade in `?traceparent=`); frames carry it in `trace`. The machine answers every HTTP call with `x-fleetlink-trace-id` and puts `traceId` in every error, so a person can quote it and `trace.get` returns the machine's spans.
 
 | Span field                      | Meaning                                      |
 | ------------------------------- | -------------------------------------------- |
