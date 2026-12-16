@@ -627,7 +627,7 @@ describe("release", () => {
     expect(cf.calls).toEqual([]);
   });
 
-  it("keeps the tunnel alive when a concurrent provision outdates the release claim", async () => {
+  it("keeps the record of a provision that raced the release", async () => {
     const inner = memoryTunnelStore();
     const other = setup({ store: inner }).allocator;
     const racing = spyStore(inner, {
@@ -639,8 +639,24 @@ describe("release", () => {
     const { allocator } = setup({ store: racing.store });
     const provisioned = await allocator.provision(request);
     expect(await allocator.release(key)).toBe(false);
+    const fresh = (await inner.get(key))!.tunnelId;
+    expect(fresh).not.toBe(provisioned.tunnelId);
+    expect(cf.tunnels().map((t) => t.id)).toEqual([fresh]);
+  });
+
+  it("keeps the tunnel id when the delete fails, so the next release retries it", async () => {
+    const store = memoryTunnelStore();
+    const { allocator } = setup({ store });
+    const provisioned = await allocator.provision(request);
+    cf.failNext(TUNNEL_ITEM, 400, { method: "DELETE" });
+    await expect(allocator.release(key)).rejects.toMatchObject({
+      code: "tunnel_deprovision_failed",
+    });
+    expect((await store.get(key))!.tunnelId).toBe(provisioned.tunnelId);
     expect(cf.tunnels().map((t) => t.id)).toEqual([provisioned.tunnelId]);
-    expect(operations()).not.toContain("delete-tunnel");
+    expect(await allocator.release(key)).toBe(true);
+    expect(cf.tunnels()).toEqual([]);
+    expect((await store.get(key))!.tunnelId).toBeNull();
   });
 
   it("treats an already deleted tunnel as released", async () => {
