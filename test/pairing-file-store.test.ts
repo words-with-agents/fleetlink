@@ -1,6 +1,6 @@
 // The file-backed pairing store and machine key: single-use consumes under concurrency, files only
 // the owner can read holding hashes only, and a device that stays paired across a machine restart.
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
@@ -114,6 +114,18 @@ describe("filePairingStore", () => {
       code: "session_revoked",
     });
   });
+
+  it("loads a file written before proofs were kept, and keeps only proofs inside their window", async () => {
+    const path = join(await folder(), "pairing.json");
+    await writeFile(path, JSON.stringify({ grants: [], sessions: [] }), { mode: 0o600 });
+    const store = await filePairingStore(path);
+    expect(await store.rememberProof("a", 2_000, 1_000)).toBe(true);
+    expect(await store.rememberProof("a", 2_000, 1_500)).toBe(false);
+    const reloaded = await filePairingStore(path);
+    expect(await reloaded.rememberProof("a", 2_000, 1_900)).toBe(false);
+    expect(await reloaded.rememberProof("b", 9_000, 2_000)).toBe(true);
+    expect(JSON.parse(await readFile(path, "utf8")).proofs).toEqual({ b: 9_000 });
+  });
 });
 
 describe("loadMachineKey", () => {
@@ -123,6 +135,20 @@ describe("loadMachineKey", () => {
     const loaded = await loadMachineKey(path);
     expect(loaded.thumbprint).toBe(created.thumbprint);
     expect(JSON.parse(await readFile(path, "utf8"))).toMatchObject({ kty: "EC", crv: "P-256" });
+  });
+
+  it("refuses a key file other accounts can read, or a symlink to one", async () => {
+    const dir = await folder();
+    const path = join(dir, "machine-key.json");
+    await loadMachineKey(path);
+    const link = join(dir, "link.json");
+    await symlink(path, link);
+    const unsafe = { code: "internal_error", message: expect.stringContaining("chmod 600") };
+    await expect(loadMachineKey(link)).rejects.toMatchObject(unsafe);
+    await chmod(path, 0o640);
+    await expect(loadMachineKey(path)).rejects.toMatchObject(unsafe);
+    await chmod(path, 0o600);
+    await expect(loadMachineKey(path)).resolves.toBeDefined();
   });
 });
 

@@ -5,8 +5,8 @@
 import { fromBase64Url, fromUtf8, randomBytes, toBase64Url, utf8 } from "../shared/encoding.ts";
 import { FleetlinkError, type ErrorCode } from "../shared/errors.ts";
 import {
-  isFrame,
   isPublicJwk,
+  isStreamFrame,
   type EnvelopeAcceptFrame,
   type EnvelopeOpenFrame,
   type SealedFrame,
@@ -163,17 +163,6 @@ function counterIv(n: number): Uint8Array<ArrayBuffer> {
   return iv;
 }
 
-const STREAM_FRAMES: ReadonlySet<string> = new Set([
-  "hello",
-  "snapshot",
-  "event",
-  "gap",
-  "req",
-  "res",
-  "ping",
-  "pong",
-]);
-
 function createChannel(input: {
   sessionId: string;
   peerThumbprint: string;
@@ -236,7 +225,7 @@ function createChannel(input: {
       } catch {
         return fail("bad_frame", "A sealed frame does not hold JSON.");
       }
-      if (!isFrame(value) || !STREAM_FRAMES.has(value.t))
+      if (!isStreamFrame(value))
         return fail("bad_frame", "A sealed frame does not hold a stream frame.");
       return value as StreamFrame;
     },

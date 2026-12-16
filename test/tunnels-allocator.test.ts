@@ -934,6 +934,33 @@ describe("memoryTunnelStore", () => {
     await store.claimRelease({ ...key, tunnelId: "t1", generation });
     expect(await store.countByOwner(key.owner)).toBe(1);
   });
+
+  it("refuses a reservation past maxPerOwner in the same step, a revived one included", async () => {
+    const store = memoryTunnelStore();
+    await store.reserve({ ...key, hostname: "h1", tunnelName: "t1", maxPerOwner: 1 });
+    const second = { ...key, machineId: "m2", hostname: "h2", tunnelName: "t2", maxPerOwner: 1 };
+    await expect(store.reserve(second)).rejects.toMatchObject({
+      code: "tunnel_limit_exceeded",
+      message: "managed tunnel limit reached: 1 of 1 in use",
+    });
+    expect(
+      await store.reserve({ ...key, hostname: "h1", tunnelName: "t1", maxPerOwner: 1 }),
+    ).toMatchObject({ hostname: "h1" });
+
+    await store.recordTunnel({ ...key, tunnelId: "t1" });
+    await store.markReady({ ...key, at: 1 });
+    await store.claimRelease({
+      ...key,
+      tunnelId: "t1",
+      generation: (await store.get(key))!.generation,
+    });
+    expect(await store.countByOwner(key.owner)).toBe(0);
+    expect(
+      await store.reserve({ ...key, hostname: "h1", tunnelName: "t1", maxPerOwner: 1 }),
+    ).toMatchObject({ hostname: "h1", readyAt: null });
+    await expect(store.reserve(second)).rejects.toMatchObject({ code: "tunnel_limit_exceeded" });
+    expect(await store.countByOwner(key.owner)).toBe(1);
+  });
 });
 
 describe("secrets and spans", () => {

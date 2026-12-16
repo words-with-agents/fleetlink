@@ -418,6 +418,8 @@ export function createTunnelAllocator(options: TunnelAllocatorOptions): TunnelAl
     const key: TunnelKey = { owner: input.owner, machineId: input.machineId };
     const failed = "tunnel_provision_failed";
 
+    // A cheap refusal for any store. The store's `reserve` is what holds the limit when several
+    // machines of one owner provision at once.
     await step(failed, "check-tunnel-limit", async () => {
       const own = await store.get(key);
       const others = (await store.countByOwner(key.owner)) - (own && isLive(own) ? 1 : 0);
@@ -435,6 +437,7 @@ export function createTunnelAllocator(options: TunnelAllocatorOptions): TunnelAl
         ...key,
         hostname: `${label}.${baseDomain}`,
         tunnelName: `fleetlink-${label}`,
+        maxPerOwner,
       }),
     );
     const { hostname, tunnelName } = allocation;
@@ -597,6 +600,11 @@ export function memoryTunnelStore(options: { readonly clock?: Clock } = {}): Tun
     const row = rows.get(keyOf(key));
     if (row) rows.set(keyOf(key), { ...row, ...patch, generation: nextGeneration() });
   };
+  const liveFor = (owner: string) => {
+    let count = 0;
+    for (const row of rows.values()) if (row.owner === owner && isLive(row)) count += 1;
+    return count;
+  };
 
   return {
     async get(key) {
@@ -604,7 +612,19 @@ export function memoryTunnelStore(options: { readonly clock?: Clock } = {}): Tun
     },
     async reserve(input) {
       const existing = rows.get(keyOf(input));
-      if (existing) return existing;
+      if (existing && isLive(existing)) return existing;
+      const inUse = liveFor(input.owner);
+      if (input.maxPerOwner !== undefined && inUse >= input.maxPerOwner) {
+        throw new FleetlinkError(
+          "tunnel_limit_exceeded",
+          `managed tunnel limit reached: ${inUse} of ${input.maxPerOwner} in use`,
+        );
+      }
+      if (existing) {
+        // Live again from here, so the limit counts it before its new tunnel exists.
+        update(input, { readyAt: null });
+        return rows.get(keyOf(input))!;
+      }
       const created: TunnelAllocation = {
         owner: input.owner,
         machineId: input.machineId,
@@ -619,9 +639,7 @@ export function memoryTunnelStore(options: { readonly clock?: Clock } = {}): Tun
       return created;
     },
     async countByOwner(owner) {
-      let count = 0;
-      for (const row of rows.values()) if (row.owner === owner && isLive(row)) count += 1;
-      return count;
+      return liveFor(owner);
     },
     async recordTunnel(input) {
       update(input, { tunnelId: input.tunnelId });

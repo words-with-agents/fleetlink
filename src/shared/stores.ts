@@ -60,6 +60,13 @@ export interface PairingStore {
   }>;
   /** Marks the grant or session with this id revoked. Returns which it was, or null if neither. */
   revoke(id: string, now: number): Promise<"grant" | "session" | null>;
+  /**
+   * The replay store for proofs that mint tickets: keeps `key` until `expiresAt` and returns false
+   * when it was already there at `now`. Atomic, and resolves only once a restart would remember
+   * the key, so a captured proof cannot mint a ticket again after the machine restarts. Forgets
+   * keys once `expiresAt` passes.
+   */
+  rememberProof(key: string, expiresAt: number, now: number): Promise<boolean>;
 }
 
 /** Remembers proof ids until they can no longer pass the time window. Default: `memoryReplayStore()` from `fleetlink/identity`. */
@@ -92,9 +99,20 @@ export interface TunnelAllocation extends TunnelKey {
 /** Managed tunnel allocations. Default: `memoryTunnelStore()` from `fleetlink/tunnels`. */
 export interface TunnelStore {
   get(key: TunnelKey): Promise<TunnelAllocation | null>;
-  /** Returns the existing allocation for the key, or creates one with no tunnel or DNS record yet. */
+  /**
+   * Returns the key's live allocation, or creates one with no tunnel or DNS record yet. A released
+   * allocation is made live again (`readyAt` cleared) and keeps its hostname. With `maxPerOwner`,
+   * rejects with `FleetlinkError` `tunnel_limit_exceeded` instead of creating or reviving one when
+   * the owner already holds that many live allocations. The count and the write are one atomic
+   * step: a store shared by several allocator processes must do both in one transaction (or under
+   * a per-owner lock), or concurrent provisions for different machines all pass the limit.
+   */
   reserve(
-    input: TunnelKey & { readonly hostname: string; readonly tunnelName: string },
+    input: TunnelKey & {
+      readonly hostname: string;
+      readonly tunnelName: string;
+      readonly maxPerOwner?: number;
+    },
   ): Promise<TunnelAllocation>;
   /**
    * Allocations this owner holds that are not released, for `maxPerOwner`. A released one has

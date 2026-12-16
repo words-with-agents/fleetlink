@@ -18,6 +18,15 @@ export const PROTOCOL_CLOSE_CODES = {
 } as const;
 /** How long a close waits for the peer's close frame before dropping the TCP socket. */
 const CLOSE_TIMEOUT_MS = 2_000;
+const DEFAULT_MAX_FRAGMENTS = 1_024;
+/** Unsent bytes, in messages of `maxPayload`, after which a peer that does not read is dropped. */
+const MAX_UNSENT_MESSAGES = 4;
+
+/** Codes a peer may send in a close frame (RFC 6455 §7.4.1, §7.4.2 and the IANA registry). */
+const validCloseCode = (code: number) =>
+  (code >= 1000 && code <= 1003) ||
+  (code >= 1007 && code <= 1014) ||
+  (code >= 3000 && code <= 4999);
 const STATUS_TEXT: Readonly<Record<number, string>> = {
   400: "Bad Request",
   403: "Forbidden",
@@ -27,8 +36,10 @@ const STATUS_TEXT: Readonly<Record<number, string>> = {
 export interface ServerSocketOptions {
   /** Largest message, after reassembling fragments. */
   readonly maxPayload: number;
-  /** Close code and reason for a message over `maxPayload`. */
+  /** Close code and reason for a message over `maxPayload` or `maxFragments`. */
   readonly tooBig: { readonly code: number; readonly reason: string };
+  /** Most frames one message may be split into. Default 1024. */
+  readonly maxFragments?: number;
   /** Headers added to the 101 answer. */
   readonly headers?: Readonly<Record<string, string>>;
 }
@@ -110,14 +121,62 @@ export async function acceptWebSocket(
 
   let readyState = 1;
   let reading = false;
-  let buffered = Uint8Array.from(head);
+  // Received bytes stay in the chunks they came in and are copied once, when a frame is complete,
+  // so a frame sent in many small chunks costs time linear in its size.
+  let chunks: Uint8Array[] = head.byteLength > 0 ? [Uint8Array.from(head)] : [];
+  let firstChunk = 0;
+  let available = head.byteLength;
+  const maxFragments = options.maxFragments ?? DEFAULT_MAX_FRAGMENTS;
   let fragments: Uint8Array[] | null = null;
   let fragmentBytes = 0;
   let closeTimer: ReturnType<typeof setTimeout> | undefined;
   let closeEvent: { code: number; reason: string } | null = null;
 
+  /** The first `n` received bytes, `n <= available`, without consuming them. */
+  const peek = (n: number): Uint8Array => {
+    const first = chunks[firstChunk];
+    if (first && first.byteLength >= n) return first.subarray(0, n);
+    const out = new Uint8Array(n);
+    let at = 0;
+    for (let i = firstChunk; at < n; i++) {
+      const part = (chunks[i] ?? new Uint8Array(0)).subarray(0, n - at);
+      out.set(part, at);
+      at += part.byteLength;
+    }
+    return out;
+  };
+  /** Consumes the first `n` received bytes, `n <= available`, into a new array. */
+  const take = (n: number): Uint8Array => {
+    const out = new Uint8Array(n);
+    let at = 0;
+    while (at < n) {
+      const chunk = chunks[firstChunk] ?? new Uint8Array(0);
+      const part = chunk.subarray(0, n - at);
+      out.set(part, at);
+      at += part.byteLength;
+      if (part.byteLength === chunk.byteLength) chunks[firstChunk++] = new Uint8Array(0);
+      else chunks[firstChunk] = chunk.subarray(part.byteLength);
+    }
+    available -= n;
+    if (firstChunk > 64 && firstChunk * 2 > chunks.length) {
+      chunks = chunks.slice(firstChunk);
+      firstChunk = 0;
+    }
+    return out;
+  };
+  const discard = () => {
+    chunks = [];
+    firstChunk = 0;
+    available = 0;
+  };
+
   const write = (opcode: number, payload: Uint8Array) => {
     if (socket.destroyed || !socket.writable) return;
+    // A peer that stops reading would otherwise hold every message sent to it in memory.
+    if (socket.writableLength > MAX_UNSENT_MESSAGES * options.maxPayload) {
+      socket.destroy();
+      return;
+    }
     const length = payload.byteLength;
     const header = new Uint8Array(length < 126 ? 2 : length < 65_536 ? 4 : 10);
     const view = new DataView(header.buffer);
@@ -160,7 +219,7 @@ export async function acceptWebSocket(
   const fail = (code: number, reason: string) => {
     sendClose(code, reason);
     socket.end();
-    buffered = new Uint8Array(0);
+    discard();
   };
 
   const onClose = (payload: Uint8Array) => {
@@ -169,6 +228,7 @@ export async function acceptWebSocket(
     let reason = "";
     if (payload.byteLength >= 2) {
       code = new DataView(payload.buffer, payload.byteOffset).getUint16(0);
+      if (!validCloseCode(code)) return fail(PROTOCOL_CLOSE_CODES.protocolError, "bad_frame");
       try {
         reason = fromUtf8(payload.subarray(2));
       } catch {
@@ -197,11 +257,12 @@ export async function acceptWebSocket(
     emit("message", { data: text });
   };
 
-  /** Reads every complete frame in `buffered`; returns when it needs more bytes. */
+  /** Reads every complete frame received; returns when it needs more bytes. */
   const parse = () => {
-    while (reading && readyState !== 3 && buffered.byteLength >= 2) {
-      const first = buffered[0] ?? 0;
-      const second = buffered[1] ?? 0;
+    while (reading && readyState !== 3 && available >= 2) {
+      const start = peek(Math.min(available, 14));
+      const first = start[0] ?? 0;
+      const second = start[1] ?? 0;
       const fin = (first & 0x80) !== 0;
       const opcode = first & 0x0f;
       const control = opcode >= 8;
@@ -215,25 +276,27 @@ export async function acceptWebSocket(
         (control && (!fin || length > 125))
       )
         return fail(PROTOCOL_CLOSE_CODES.protocolError, "bad_frame");
-      const view = new DataView(buffered.buffer, buffered.byteOffset, buffered.byteLength);
+      const view = new DataView(start.buffer, start.byteOffset, start.byteLength);
       if (length === 126) {
-        if (buffered.byteLength < 4) return;
+        if (available < 4) return;
         length = view.getUint16(2);
         offset = 4;
       } else if (length === 127) {
-        if (buffered.byteLength < 10) return;
+        if (available < 10) return;
         const big = view.getBigUint64(2);
         length = big > BigInt(options.maxPayload) ? Number.POSITIVE_INFINITY : Number(big);
         offset = 10;
       }
       if (!control && (fragments ? fragmentBytes : 0) + length > options.maxPayload)
         return fail(options.tooBig.code, options.tooBig.reason);
-      if (buffered.byteLength < offset + 4 + length) return;
-      const mask = buffered.subarray(offset, offset + 4);
-      const payload = buffered.slice(offset + 4, offset + 4 + length);
+      if (!control && opcode === OPCODE.continuation && (fragments?.length ?? 0) >= maxFragments)
+        return fail(options.tooBig.code, options.tooBig.reason);
+      if (available < offset + 4 + length) return;
+      const frame = take(offset + 4 + length);
+      const mask = frame.subarray(offset, offset + 4);
+      const payload = frame.subarray(offset + 4);
       for (let i = 0; i < payload.byteLength; i++)
         payload[i] = (payload[i] ?? 0) ^ (mask[i & 3] ?? 0);
-      buffered = buffered.subarray(offset + 4 + length);
 
       if (opcode === OPCODE.close) {
         onClose(payload);
@@ -242,7 +305,8 @@ export async function acceptWebSocket(
       // After our close frame only the peer's close matters.
       if (readyState !== 1) continue;
       if (opcode === OPCODE.ping) {
-        write(OPCODE.pong, payload);
+        // A pong is owed only to a peer that reads; one that does not gets none queued.
+        if (!socket.writableNeedDrain) write(OPCODE.pong, payload);
         continue;
       }
       if (opcode === OPCODE.pong) continue;
@@ -270,10 +334,8 @@ export async function acceptWebSocket(
   };
 
   socket.on("data", (chunk: Uint8Array) => {
-    const next = new Uint8Array(buffered.byteLength + chunk.byteLength);
-    next.set(buffered, 0);
-    next.set(chunk, buffered.byteLength);
-    buffered = next;
+    chunks.push(chunk);
+    available += chunk.byteLength;
     parse();
   });
   socket.on("error", () => emit("error"));

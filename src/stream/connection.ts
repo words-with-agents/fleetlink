@@ -41,7 +41,40 @@ export interface ConnectionDeps {
   readonly handshakeTimeoutMs: number;
   /** Refuses an envelope nonce seen before. */
   readonly freshNonce: (input: { thumbprint: string; nonce: string; iat: number }) => boolean;
+  readonly traces: TraceOwners;
 }
+
+/** Which session started each trace, so `trace.get` shows a session only its own requests' spans. */
+export interface TraceOwners {
+  claim(sessionId: string, traceId: string): void;
+  owns(sessionId: string, traceId: string): boolean;
+}
+
+/** Traces remembered per session, oldest forgotten first. */
+const TRACES_PER_SESSION = 256;
+
+export function createTraceOwners(recorder: SpanRecorder | undefined): TraceOwners {
+  const owners = new Map<string, string>();
+  const bySession = new Map<string, Set<string>>();
+  return {
+    claim(sessionId, traceId) {
+      // A trace the recorder already holds spans of belongs to someone else, even once forgotten.
+      if (owners.has(traceId) || spansFor(recorder, traceId).length > 0) return;
+      owners.set(traceId, sessionId);
+      const traces = bySession.get(sessionId) ?? new Set<string>();
+      bySession.set(sessionId, traces);
+      traces.add(traceId);
+      if (traces.size <= TRACES_PER_SESSION) return;
+      const [oldest] = traces;
+      traces.delete(oldest!);
+      owners.delete(oldest!);
+    },
+    owns: (sessionId, traceId) => owners.get(traceId) === sessionId,
+  };
+}
+
+/** `setTimeout` fires at once for anything past 2^31 - 1 ms, so a long wait is taken in steps. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 export type Admission =
   | { readonly kind: "ticket"; readonly ticket: string | null }
@@ -92,6 +125,7 @@ export function openConnection(
   let lastHeard = clock.now();
   let heartbeat: unknown;
   let handshakeTimer: unknown;
+  let expiryTimer: unknown;
   let outbox = Promise.resolve();
   const subscriptions = new Map<string, Subscription>();
   const pending = new Map<string, (error: FleetlinkError) => void>();
@@ -114,6 +148,7 @@ export function openConnection(
     closed = true;
     clock.clearTimeout(heartbeat);
     clock.clearTimeout(handshakeTimer);
+    clock.clearTimeout(expiryTimer);
     for (const subscription of subscriptions.values()) subscription.stop();
     subscriptions.clear();
     for (const abort of pending.values())
@@ -122,8 +157,11 @@ export function openConnection(
     onClose(connection);
   };
 
+  const expired = () => session !== null && clock.now() >= session.expiresAt;
+
   const send = (frame: StreamFrame) => {
     if (closed || socket.readyState !== 1) return;
+    if (expired()) return connection.close(CLOSE_CODES.revoked, "session_invalid");
     if (!channel) return socket.send(encodeFrame(frame));
     const sealing = channel;
     // Sealing is async and counters must leave in order, so frames queue behind each other.
@@ -305,7 +343,8 @@ export function openConnection(
         const params = frame.params;
         if (!isRecord(params) || typeof params.traceId !== "string")
           throw new FleetlinkError("invalid_request", "trace.get needs { traceId }.");
-        return { result: { spans: spansFor(deps.recorder, params.traceId) } };
+        const own = deps.traces.owns(current.sessionId, params.traceId);
+        return { result: { spans: own ? spansFor(deps.recorder, params.traceId) : [] } };
       }
       case BUILT_IN_METHODS.subscribe:
         return subscribe(frame.params, current, span, context);
@@ -336,6 +375,7 @@ export function openConnection(
       name: "machine.request",
       attributes: { method: frame.method },
     });
+    if (session) deps.traces.claim(session.sessionId, span.context.traceId);
     if (pending.has(frame.id)) {
       const error = new FleetlinkError("invalid_request", "A request with this id is pending.");
       send(
@@ -409,8 +449,6 @@ export function openConnection(
   const tick = () => {
     if (closed) return;
     const now = clock.now();
-    if (session && now >= session.expiresAt)
-      return connection.close(CLOSE_CODES.revoked, "session_invalid");
     if (now - lastHeard > 2 * deps.heartbeatMs)
       return connection.close(CLOSE_CODES.goingAway, "timeout");
     send({ t: "ping", ts: now });
@@ -434,6 +472,14 @@ export function openConnection(
       trace: formatTraceparent(connectSpan.context),
     });
     heartbeat = clock.setTimeout(tick, deps.heartbeatMs);
+    watchExpiry();
+  };
+
+  const watchExpiry = () => {
+    if (closed || !session) return;
+    const left = session.expiresAt - clock.now();
+    if (left <= 0) return connection.close(CLOSE_CODES.revoked, "session_invalid");
+    expiryTimer = clock.setTimeout(watchExpiry, Math.min(left, MAX_TIMER_MS));
   };
 
   const refuse = (code: number, error: unknown, fallback: ErrorCode) => {
