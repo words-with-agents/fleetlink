@@ -16,6 +16,21 @@ export interface Transport {
   send(frame: StreamFrame): void;
   /** One listener; frames arrive in the order the socket received them, those before it included. */
   onFrame(listener: (frame: StreamFrame) => void): void;
+  /** The reason this side closed the socket with, if it did. The peer's echo may carry only the code. */
+  readonly closedFor: string | null;
+}
+
+function closer(socket: WebSocketLike) {
+  let reason: string | null = null;
+  return {
+    close(code: number, why: string) {
+      reason ??= why;
+      socket.close(code, why);
+    },
+    get reason() {
+      return reason;
+    },
+  };
 }
 
 /** Holds frames until the listener is set, so a frame that lands during setup is not lost. */
@@ -37,10 +52,11 @@ function outlet() {
 /** Plaintext frames. Anything that is not a stream frame closes the socket with 4400. */
 export function plainTransport(socket: WebSocketLike): Transport {
   const frames = outlet();
+  const closing = closer(socket);
   socket.addEventListener("message", (event) => {
     const frame = typeof event.data === "string" ? parseFrame(event.data) : null;
     if (!frame || frame.t === "env-open" || frame.t === "env-accept" || frame.t === "sealed")
-      return socket.close(CLOSE_CODES.badFrame, "bad_frame");
+      return closing.close(CLOSE_CODES.badFrame, "bad_frame");
     frames.deliver(frame);
   });
   return {
@@ -48,6 +64,9 @@ export function plainTransport(socket: WebSocketLike): Transport {
       if (socket.readyState === 1) socket.send(encodeFrame(frame));
     },
     onFrame: frames.onFrame,
+    get closedFor() {
+      return closing.reason;
+    },
   };
 }
 
@@ -68,6 +87,7 @@ export async function sealedTransport(
   input: SealedTransportInput,
 ): Promise<Transport> {
   const frames = outlet();
+  const closing = closer(socket);
   let acceptSeen = false;
   let accepted: ((frame: EnvelopeAcceptFrame) => void) | null = null;
   let refused: ((error: FleetlinkError) => void) | null = null;
@@ -83,18 +103,18 @@ export async function sealedTransport(
   let inbox = Promise.resolve();
 
   const fail = (code: number, error: unknown, fallback: "bad_frame" | "envelope_decrypt_failed") =>
-    socket.close(code, isFleetlinkError(error) ? error.code : fallback);
+    closing.close(code, isFleetlinkError(error) ? error.code : fallback);
 
   socket.addEventListener("message", (event) => {
     const frame = typeof event.data === "string" ? parseFrame(event.data) : null;
-    if (!frame) return socket.close(CLOSE_CODES.badFrame, "bad_frame");
+    if (!frame) return closing.close(CLOSE_CODES.badFrame, "bad_frame");
     if (!acceptSeen) {
       if (frame.t !== "env-accept" || !accepted)
-        return socket.close(CLOSE_CODES.badFrame, "envelope_required");
+        return closing.close(CLOSE_CODES.badFrame, "envelope_required");
       acceptSeen = true;
       return accepted(frame);
     }
-    if (frame.t !== "sealed") return socket.close(CLOSE_CODES.badFrame, "envelope_required");
+    if (frame.t !== "sealed") return closing.close(CLOSE_CODES.badFrame, "envelope_required");
     inbox = inbox.then(async () => {
       try {
         const channel = await ready;
@@ -141,5 +161,8 @@ export async function sealedTransport(
       });
     },
     onFrame: frames.onFrame,
+    get closedFor() {
+      return closing.reason;
+    },
   };
 }

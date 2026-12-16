@@ -7,6 +7,7 @@ import type { Clock } from "../shared/clock.ts";
 import { fromUtf8, utf8 } from "../shared/encoding.ts";
 import { errorStatus, FleetlinkError, isFleetlinkError, type ErrorCode } from "../shared/errors.ts";
 import { isPublicJwk } from "../shared/frames.ts";
+import { isLoopbackHost } from "../shared/route.ts";
 import type { SpanRecorder } from "../shared/trace.ts";
 import {
   CORS_ALLOWED_HEADERS,
@@ -62,18 +63,32 @@ export function corsHeaders(
   return headers;
 }
 
-/** Fixed-window counter per client address. */
+// Distinct clients the redeem limiter tracks per window. Past it, new clients wait for the window,
+// so a flood of addresses cannot grow the map.
+const MAX_TRACKED_CLIENTS = 1024;
+
+/** Fixed-window counter per client address, over at most `MAX_TRACKED_CLIENTS` addresses. */
 function createRateLimiter(clock: Clock, limit: { max: number; windowMs: number }) {
   const windows = new Map<string, { start: number; count: number }>();
   return (key: string): boolean => {
     const now = clock.now();
     for (const [address, window] of windows)
       if (now - window.start >= limit.windowMs) windows.delete(address);
+    if (!windows.has(key) && windows.size >= MAX_TRACKED_CLIENTS) return false;
     const window = windows.get(key) ?? { start: now, count: 0 };
     windows.set(key, window);
     window.count += 1;
     return window.count <= limit.max;
   };
+}
+
+/**
+ * The address the redeem limit counts against. On a public listener a loopback peer is cloudflared,
+ * so the client is the one Cloudflare names in `CF-Connecting-IP`.
+ */
+function clientKey(request: Request, exposure: Exposure, address = "unknown"): string {
+  if (exposure !== "public" || !isLoopbackHost(address.replace(/^::ffff:/iu, ""))) return address;
+  return request.headers.get("cf-connecting-ip")?.trim() || "unknown";
 }
 
 async function readJson(request: Request): Promise<unknown> {
@@ -228,7 +243,7 @@ export function createHttpHandler(deps: HttpDeps) {
           } satisfies MachineDescriptor;
           break;
         case "redeem":
-          if (!allowRedeem(options.clientAddress ?? "unknown"))
+          if (!allowRedeem(clientKey(request, exposure, options.clientAddress)))
             throw new FleetlinkError("rate_limited", "Too many redeem calls; wait a minute.");
           body = await redeem(request, exposure, span.context);
           break;

@@ -122,6 +122,25 @@ describe("probe", () => {
     expect(result).toMatchObject({ ok: false, code: "machine_mismatch" });
   });
 
+  it("fails with envelope_required when the exposure and the route's envelope disagree", async () => {
+    const publicFetch = (async () =>
+      Response.json({ ...descriptor, exposure: "public" })) as unknown as typeof fetch;
+    const plainToPublic = await route.probe(at, { fetch: publicFetch });
+    expect(plainToPublic).toMatchObject({ ok: false, code: "envelope_required" });
+
+    const sealedToPrivate = await route.probe(
+      { ...at, needsEnvelope: true },
+      { fetch: fakeFetch({ box: "ok" }) },
+    );
+    expect(sealedToPrivate).toMatchObject({ ok: false, code: "envelope_required" });
+
+    const sealedToPublic = await route.probe(
+      { ...at, needsEnvelope: true },
+      { fetch: publicFetch },
+    );
+    expect(sealedToPublic).toMatchObject({ ok: true });
+  });
+
   it("fails with probe_failed for a bad status, a bad body and a network error", async () => {
     for (const answer of [500, 404, "garbage", "error"] as const) {
       const result = await route.probe(at, { fetch: fakeFetch({ box: answer }) });

@@ -11,7 +11,13 @@ import { createInterface } from "node:readline";
 import type { Clock } from "../shared/clock.ts";
 import { systemClock } from "../shared/clock.ts";
 import { FleetlinkError } from "../shared/errors.ts";
-import type { LoopbackOrigin, Route, RouteEndpoint } from "../shared/route.ts";
+import type {
+  LoopbackOrigin,
+  ProbeOptions,
+  ProbeResult,
+  Route,
+  RouteEndpoint,
+} from "../shared/route.ts";
 import { ROUTE_IDS } from "../shared/route.ts";
 import type { ActiveSpan, SpanRecorder, TraceContext } from "../shared/trace.ts";
 import { PATHS } from "../shared/wire.ts";
@@ -508,11 +514,54 @@ function tunnelEndpoint(route: string, httpsUrl: string): RouteEndpoint {
   };
 }
 
+const DEFAULT_READY_TIMEOUT_MS = 60_000;
+const READY_ATTEMPT_MS = 5000;
+const READY_RETRY_MS = 1000;
+
+/**
+ * Probes the tunnel's own public endpoint until it serves a public descriptor. A fresh quick-tunnel
+ * name takes seconds to resolve, so a failed attempt is retried until the deadline.
+ */
+async function awaitReachable(
+  endpoint: RouteEndpoint,
+  options: Pick<QuickTunnelRouteOptions, "probe" | "readyTimeoutMs">,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  const probe = options.probe ?? probeEndpoint;
+  const timeoutMs = options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const stop = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  for (;;) {
+    const result = await probe(endpoint, { signal: stop, timeoutMs: READY_ATTEMPT_MS });
+    if (result.ok) return;
+    if (!stop.aborted) await pause(READY_RETRY_MS, stop);
+    if (stop.aborted) {
+      signal?.throwIfAborted();
+      throw new FleetlinkError(
+        "route_publish_failed",
+        `the tunnel's public endpoint did not serve a public descriptor within ${timeoutMs} ms (${result.code})`,
+      );
+    }
+  }
+}
+
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+    function done() {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    }
+  });
+}
+
 async function publishTunnel(
   id: string,
   binary: string | (() => Promise<string>),
   mode: TunnelMode,
-  options: Pick<QuickTunnelRouteOptions, "backoff" | "onLine">,
+  options: Pick<QuickTunnelRouteOptions, "backoff" | "onLine" | "probe" | "readyTimeoutMs">,
   publishOptions: Parameters<NonNullable<Route["publish"]>>[1],
 ) {
   const cloudflared = typeof binary === "string" ? binary : await binary();
@@ -532,7 +581,9 @@ async function publishTunnel(
   });
   try {
     publishedUrl = await supervisor.ready({ signal: publishOptions?.signal });
-    return { endpoint: tunnelEndpoint(id, publishedUrl), close: () => supervisor.stop() };
+    const endpoint = tunnelEndpoint(id, publishedUrl);
+    await awaitReachable(endpoint, options, publishOptions?.signal);
+    return { endpoint, close: () => supervisor.stop() };
   } catch (error) {
     await supervisor.stop();
     throw error;
@@ -544,6 +595,10 @@ export interface QuickTunnelRouteOptions {
   readonly cloudflared: string | (() => Promise<string>);
   readonly backoff?: BackoffOptions;
   readonly onLine?: (line: string) => void;
+  /** Checks the published endpoint before `publish` resolves. Defaults to the shared probe. */
+  readonly probe?: (endpoint: RouteEndpoint, options: ProbeOptions) => Promise<ProbeResult>;
+  /** How long `publish` waits for its public endpoint to answer. Default 60000. */
+  readonly readyTimeoutMs?: number;
 }
 
 /** Id `quick-tunnel`, envelope required. `publish` supervises a quick tunnel to the origin. */
@@ -574,6 +629,10 @@ export interface ManagedTunnelRouteOptions {
   readonly origin?: LoopbackOrigin;
   readonly backoff?: BackoffOptions;
   readonly onLine?: (line: string) => void;
+  /** Checks the published endpoint before `publish` resolves. Defaults to the shared probe. */
+  readonly probe?: (endpoint: RouteEndpoint, options: ProbeOptions) => Promise<ProbeResult>;
+  /** How long `publish` waits for its public endpoint to answer. Default 60000. */
+  readonly readyTimeoutMs?: number;
 }
 
 /**

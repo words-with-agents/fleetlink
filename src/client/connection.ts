@@ -671,7 +671,7 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
       connectSpan.end("ok");
       if (hello.endpoints) learn(hello.endpoints);
       const session = goLive(opened, transport, endpoint, hello);
-      onClose = (code, reason) => drop(session, closeError(code, reason));
+      onClose = (code, reason) => drop(session, closeError(code, transport.closedFor ?? reason));
     } catch (error) {
       clock.clearTimeout(attemptTimer);
       const failure = withTrace(error, "internal_error", connectSpan.context.traceId);

@@ -71,6 +71,13 @@ export interface MachineEndpointOptions {
   readonly heartbeatMs?: number;
   /** Redeem calls per client address per window. Default `DEFAULTS.redeemLimit`. */
   readonly redeemLimit?: { readonly max: number; readonly windowMs: number };
+  /**
+   * Public sockets that may wait for the envelope handshake at once. Past it, an upgrade gets 429.
+   * Default 32.
+   */
+  readonly maxPendingPublic?: number;
+  /** How long a public socket may wait for the envelope handshake. Default `DEFAULTS.handshakeTimeoutMs`. */
+  readonly handshakeTimeoutMs?: number;
   readonly clock?: Clock;
 }
 

@@ -20,7 +20,7 @@ import {
 import type { RouteEndpoint } from "../shared/route.ts";
 import type { WebSocketLike } from "../shared/socket.ts";
 import type { ActiveSpan, Span, SpanRecorder } from "../shared/trace.ts";
-import { DEFAULTS, machineDeadlineMs } from "../shared/wire.ts";
+import { machineDeadlineMs } from "../shared/wire.ts";
 import { acceptChannel, type Channel } from "../envelope/index.ts";
 import type { AuthenticatedSession, PairingAuthority } from "../pairing/index.ts";
 import type { EventLog, LoggedEvent } from "./log.ts";
@@ -38,6 +38,7 @@ export interface ConnectionDeps {
   readonly heartbeatMs: number;
   /** The endpoints the machine publishes now, for `hello`. */
   readonly endpoints: () => readonly RouteEndpoint[];
+  readonly handshakeTimeoutMs: number;
   /** Refuses an envelope nonce seen before. */
   readonly freshNonce: (input: { thumbprint: string; nonce: string; iat: number }) => boolean;
 }
@@ -521,7 +522,7 @@ export function openConnection(
     inbox = Promise.resolve();
     handshakeTimer = clock.setTimeout(() => {
       if (!session) refuse(CLOSE_CODES.handshakeTimeout, null, "envelope_handshake_failed");
-    }, DEFAULTS.handshakeTimeoutMs);
+    }, deps.handshakeTimeoutMs);
   }
   socket.addEventListener("message", (event) => {
     inbox = inbox.then(() => receive(event.data));

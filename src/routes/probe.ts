@@ -46,6 +46,14 @@ export async function probeEndpoint(
     if (options.machineThumbprint && body.machineThumbprint !== options.machineThumbprint) {
       return fail("machine_mismatch", "the machine's thumbprint is not the one expected");
     }
+    // A public listener seals every frame, a private one does not; a mismatch would send the access
+    // token across a tunnel or stall the handshake.
+    if (endpoint.needsEnvelope && body.exposure !== "public") {
+      return fail("envelope_required", "the route needs the envelope but the listener is private");
+    }
+    if (!endpoint.needsEnvelope && body.exposure !== "private") {
+      return fail("envelope_required", "the listener is public but the route is not sealed");
+    }
     return { ok: true, latencyMs: performance.now() - started, descriptor: body };
   } catch (error) {
     if (timeout.aborted) return fail("timeout", `no answer within ${timeoutMs} ms`);
