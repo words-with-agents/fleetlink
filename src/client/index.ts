@@ -1,0 +1,123 @@
+// The device's connection to a machine: route choice, ticket, socket, envelope where the route needs
+// it, resubscribe from each topic's cursor, and reconnect with backoff. Exported from fleetlink/stream.
+import type { Clock } from "../shared/clock.ts";
+import type { FleetlinkError } from "../shared/errors.ts";
+import type { KeyPair } from "../shared/keys.ts";
+import type { Route, RouteEndpoint } from "../shared/route.ts";
+import type { WebSocketConstructor } from "../shared/socket.ts";
+import type { SpanRecorder, TraceContext } from "../shared/trace.ts";
+import type { Credential } from "../shared/wire.ts";
+
+export interface BackoffOptions {
+  /** Default 500. */
+  readonly initialMs?: number;
+  /** Default 30000. */
+  readonly maxMs?: number;
+  /** Default 2. */
+  readonly factor?: number;
+  /** Fraction of each delay randomized, 0 to 1. Default 0.2. */
+  readonly jitter?: number;
+}
+
+export interface ConnectOptions {
+  readonly credential: Credential;
+  /** The key the credential is bound to. */
+  readonly key: KeyPair;
+  /** Default `credential.endpoints`. */
+  readonly endpoints?: readonly RouteEndpoint[];
+  readonly routes: readonly Route[];
+  /** Route ids, most preferred first. */
+  readonly preference?: readonly string[];
+  readonly trace?: SpanRecorder;
+  /** Default `DEFAULTS.requestTimeoutMs`. */
+  readonly requestTimeoutMs?: number;
+  readonly backoff?: BackoffOptions;
+  readonly clock?: Clock;
+  readonly fetch?: typeof fetch;
+  /** Default the global `WebSocket`. */
+  readonly WebSocket?: WebSocketConstructor;
+}
+
+/**
+ * `connecting`: choosing a route, fetching a ticket, opening, handshaking. `open`: hello received.
+ * `backoff`: waiting to retry. `blocked`: the machine refused the credential (revoked, expired,
+ * wrong machine); no retry until a new credential. `closed`: `close()` was called.
+ */
+export type ConnectionState = "connecting" | "open" | "backoff" | "blocked" | "closed";
+
+export interface ConnectionStatus {
+  readonly state: ConnectionState;
+  /** The endpoint in use or last tried. */
+  readonly route: RouteEndpoint | null;
+  /** Failed attempts since the last `open`. */
+  readonly attempt: number;
+  /** When the next attempt starts, in `backoff`. */
+  readonly retryAt: number | null;
+  /** Why the last attempt failed, with its trace id. */
+  readonly error: FleetlinkError | null;
+}
+
+/**
+ * What a subscriber receives. After a reconnect the client resubscribes from the last seq it
+ * delivered, so a subscriber sees no duplicate and no hole; when the machine cannot replay, it sees
+ * a `gap` and then a fresh `snapshot`.
+ */
+export type StreamMessage =
+  | {
+      readonly kind: "snapshot";
+      readonly topic: string;
+      readonly seq: number;
+      readonly data: unknown;
+    }
+  | {
+      readonly kind: "event";
+      readonly topic: string;
+      readonly seq: number;
+      readonly data: unknown;
+      readonly at: number;
+    }
+  | {
+      readonly kind: "gap";
+      readonly topic: string;
+      readonly from: number;
+      readonly oldest: number;
+      readonly head: number;
+    };
+
+export interface SubscribeOptions {
+  /** Resume after this seq instead of starting from a snapshot. */
+  readonly from?: number;
+}
+
+export interface RequestOptions {
+  /** Default the connection's `requestTimeoutMs`. */
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+  /** Parent for the request span. */
+  readonly trace?: TraceContext;
+}
+
+export interface Connection {
+  readonly state: ConnectionState;
+  readonly route: RouteEndpoint | null;
+  readonly status: ConnectionStatus;
+  /** Subscribes now, or on the next `open`. Returns the unsubscribe. */
+  subscribe(
+    topic: string,
+    listener: (message: StreamMessage) => void,
+    options?: SubscribeOptions,
+  ): () => void;
+  /**
+   * Sends a request and resolves with its result. Waits for `open` within the timeout. Rejects with
+   * a `FleetlinkError` that carries the trace id: the machine's code, `timeout`, or `connection_closed`.
+   */
+  request<T = unknown>(method: string, params?: unknown, options?: RequestOptions): Promise<T>;
+  onState(listener: (status: ConnectionStatus) => void): () => void;
+  /** Closes the socket and stops reconnecting. Pending requests reject with `connection_closed`. */
+  close(): void;
+}
+
+/** Starts connecting at once and keeps the connection up until `close()` or `blocked`. */
+export function connect(options: ConnectOptions): Connection {
+  throw new Error("fleetlink: not implemented");
+}

@@ -1,0 +1,52 @@
+fleetlink
+Copyright (c) 2026 the fleetlink authors. Released under the MIT License (see LICENSE).
+
+Parts of fleetlink are derived from T3 Code (https://github.com/pingdotgg/t3code):
+
+  MIT License
+
+  Copyright (c) 2026 T3 Tools Inc.
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+Files that carry code derived from T3 Code, and what they take from it:
+
+  src/identity/**          DPoP proof creation and verification, failure codes,
+                           JWK thumbprints, the proof replay key
+  src/pairing/**           pairing grants, sessions and WebSocket tickets, their
+                           lifetimes and stores
+  src/stream/**            event replay by sequence, the WebSocket ticket check,
+                           CORS and private network access headers
+  src/client/**            the connection supervisor, its states and backoff
+  src/routes/**            the Tailscale route: status, serve and probe
+  src/trace/**             trace and span propagation between hops
+  src/tunnels/machine.ts   cloudflared release assets, pinned checksums, output
+                           classification and process supervision
+  src/tunnels/allocator.ts managed tunnel allocations, generation claims and the
+                           per-owner limit
+
+Rule: a file that carries code derived from T3 Code starts with this header,
+kept through every later change:
+
+  // Portions derived from T3 Code (https://github.com/pingdotgg/t3code).
+  // Copyright (c) 2026 T3 Tools Inc. MIT License; see NOTICE.
+
+A file in the list above that ends up with no derived code needs no header.
+A file outside the list that takes code from T3 Code adds the header and a line
+here in the same commit.
