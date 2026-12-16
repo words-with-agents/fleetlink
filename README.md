@@ -103,6 +103,8 @@ await connection.request("send", { text: "hello" });
 
 `test/readme.test.ts` runs both examples against each other.
 
+Chrome asks the user before a public site reaches loopback or a tailnet address. A probe waits up to 30 seconds for that answer. `networkPermission(endpoint.httpUrl)` from `fleetlink/routes` returns the permission, so a page can tell the user to choose Allow, or explain a `denied` state. It returns null in browsers without the permission.
+
 ## Routes
 
 | Route            | Reaches the machine from     | Who can read the traffic                                                                                                    |

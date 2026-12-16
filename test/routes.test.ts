@@ -3,9 +3,10 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import {
   loopbackRoute,
+  networkPermission,
   resolveRoute,
   tailscaleRoute,
   tunnelEndpoint,
@@ -153,6 +154,82 @@ describe("probe", () => {
   it("fails with timeout when nothing answers in time", async () => {
     const result = await route.probe(at, { fetch: fakeFetch({ box: "hang" }), timeoutMs: 30 });
     expect(result).toMatchObject({ ok: false, code: "timeout" });
+  });
+
+  describe("while the browser asks for local network access", () => {
+    class Permission extends EventTarget {
+      state = "prompt";
+      answer(state: string) {
+        this.state = state;
+        this.dispatchEvent(new Event("change"));
+      }
+    }
+    function browser(known: string) {
+      const permission = new Permission();
+      const asked: string[] = [];
+      vi.stubGlobal("navigator", {
+        permissions: {
+          query: async ({ name }: { name: string }) => {
+            asked.push(name);
+            if (name !== known) throw new TypeError(`unknown permission ${name}`);
+            return permission;
+          },
+        },
+      });
+      return { permission, asked };
+    }
+    /** Holds every request until the permission changes, as Chrome does. */
+    const heldFetch = (permission: Permission, after: Answer) =>
+      (async (input: URL, init?: RequestInit) => {
+        await new Promise((resolve, reject) => {
+          permission.addEventListener("change", resolve);
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        });
+        if (permission.state === "denied") throw new TypeError("Failed to fetch");
+        return fakeFetch({ box: after })(input, init);
+      }) as typeof fetch;
+    afterEach(() => vi.unstubAllGlobals());
+
+    it.each(["local-network", "local-network-access"])(
+      "waits for the answer (%s)",
+      async (name) => {
+        const { permission } = browser(name);
+        const pending = route.probe(at, { fetch: heldFetch(permission, "ok"), timeoutMs: 30 });
+        setTimeout(() => permission.answer("granted"), 120);
+        expect(await pending).toMatchObject({ ok: true });
+      },
+    );
+
+    it("gives the machine its usual time once the user allows it", async () => {
+      const { permission } = browser("local-network");
+      const pending = route.probe(at, { fetch: heldFetch(permission, "hang"), timeoutMs: 30 });
+      setTimeout(() => permission.answer("granted"), 60);
+      expect(await pending).toMatchObject({ code: "timeout", message: "no answer within 30 ms" });
+    });
+
+    it("fails when the user refuses", async () => {
+      const { permission } = browser("local-network");
+      const pending = route.probe(at, { fetch: heldFetch(permission, "ok"), timeoutMs: 30 });
+      setTimeout(() => permission.answer("denied"), 60);
+      expect(await pending).toMatchObject({ ok: false, code: "probe_failed" });
+    });
+
+    it("does not wait on a tunnel, which is a public address", async () => {
+      const { permission, asked } = browser("local-network");
+      const sealed = { ...at, needsEnvelope: true };
+      const pending = route.probe(sealed, {
+        fetch: heldFetch(permission, "ok"),
+        timeoutMs: 30,
+      });
+      expect(await pending).toMatchObject({ ok: false, code: "timeout" });
+      expect(asked).toEqual([]);
+    });
+
+    it("asks about loopback by its own name", async () => {
+      const { asked } = browser("loopback-network");
+      await networkPermission("http://127.0.0.1:4100");
+      expect(asked).toEqual(["loopback-network"]);
+    });
   });
 
   it("fails with probe_failed when the caller aborts", async () => {

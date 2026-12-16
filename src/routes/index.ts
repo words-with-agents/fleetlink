@@ -12,6 +12,7 @@ export {
   ROUTE_IDS,
 } from "../shared/route.ts";
 export { loopbackRoute, type LoopbackRouteOptions } from "./loopback.ts";
+export { networkPermission, type NetworkPermission } from "./permission.ts";
 export { probeEndpoint } from "./probe.ts";
 export { resolveRoute, type ResolvedRoute, type ResolveRouteOptions } from "./resolve.ts";
 export { tailscaleRoute, type TailscaleRouteOptions } from "./tailscale.ts";

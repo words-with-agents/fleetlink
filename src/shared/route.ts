@@ -40,7 +40,7 @@ export interface ProbeOptions {
   readonly signal?: AbortSignal;
   /** Fails the probe with `machine_mismatch` when the descriptor's thumbprint differs. */
   readonly machineThumbprint?: string;
-  /** Default 2500. */
+  /** Default 2500. Starts over once the user answers the browser's local network prompt. */
   readonly timeoutMs?: number;
   readonly fetch?: typeof fetch;
   /** Sent as `traceparent`, so the machine's descriptor span joins the caller's trace. */

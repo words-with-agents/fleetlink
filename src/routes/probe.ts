@@ -4,8 +4,11 @@ import type { ErrorCode } from "../shared/errors.ts";
 import type { ProbeOptions, ProbeResult, RouteEndpoint } from "../shared/route.ts";
 import { HEADERS, PATHS, PROTOCOL_VERSION, type MachineDescriptor } from "../shared/wire.ts";
 import { formatTraceparent } from "../trace/index.ts";
+import { networkPermission } from "./permission.ts";
 
 const DEFAULT_PROBE_TIMEOUT_MS = 2500;
+/** How long a probe waits for the user to answer the browser's local network prompt. */
+const PERMISSION_PROMPT_MS = 30_000;
 
 function fail(code: ErrorCode, message: string): ProbeResult {
   return { ok: false, code, message };
@@ -32,8 +35,28 @@ export async function probeEndpoint(
   options: ProbeOptions = {},
 ): Promise<ProbeResult> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
-  const timeout = AbortSignal.timeout(timeoutMs);
-  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  const deadline = new AbortController();
+  const expire = () => deadline.abort();
+  let timer = setTimeout(expire, timeoutMs);
+  let waitMs = timeoutMs;
+  const done = new AbortController();
+  const restart = (ms: number) => {
+    if (done.signal.aborted) return;
+    clearTimeout(timer);
+    waitMs = ms;
+    timer = setTimeout(expire, ms);
+  };
+  // The browser holds the request while it asks, so the machine's time starts with the answer.
+  if (!endpoint.needsEnvelope) {
+    void networkPermission(endpoint.httpUrl).then((permission) => {
+      if (permission?.state !== "prompt") return;
+      restart(Math.max(timeoutMs, PERMISSION_PROMPT_MS));
+      permission.addEventListener("change", () => restart(timeoutMs), { signal: done.signal });
+    });
+  }
+  const signal = options.signal
+    ? AbortSignal.any([options.signal, deadline.signal])
+    : deadline.signal;
   const doFetch = options.fetch ?? fetch;
   const started = performance.now();
   try {
@@ -60,10 +83,13 @@ export async function probeEndpoint(
     }
     return { ok: true, latencyMs: performance.now() - started, descriptor: body };
   } catch (error) {
-    if (timeout.aborted) return fail("timeout", `no answer within ${timeoutMs} ms`);
+    if (deadline.signal.aborted) return fail("timeout", `no answer within ${waitMs} ms`);
     if (options.signal?.aborted) return fail("probe_failed", "probe aborted");
     const reason = error instanceof Error ? error.message : "request failed";
     return fail("probe_failed", reason);
+  } finally {
+    clearTimeout(timer);
+    done.abort();
   }
 }
 
