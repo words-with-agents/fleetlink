@@ -1,0 +1,90 @@
+{
+  "name": "fleetlink",
+  "version": "0.0.0",
+  "description": "Reach a machine of yours from anywhere: pair a device once, then a scoped, traced event stream over loopback, Tailscale or a Cloudflare tunnel, encrypted end to end where someone else's server carries it.",
+  "keywords": [
+    "cloudflare-tunnel",
+    "dpop",
+    "pairing",
+    "remote",
+    "tailscale",
+    "websocket"
+  ],
+  "homepage": "https://github.com/words-with-agents/fleetlink#readme",
+  "bugs": "https://github.com/words-with-agents/fleetlink/issues",
+  "license": "MIT",
+  "author": "onmax",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/words-with-agents/fleetlink.git"
+  },
+  "files": [
+    "dist",
+    "NOTICE"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.mts",
+      "default": "./dist/index.mjs"
+    },
+    "./identity": {
+      "types": "./dist/identity/index.d.mts",
+      "default": "./dist/identity/index.mjs"
+    },
+    "./pairing": {
+      "types": "./dist/pairing/index.d.mts",
+      "default": "./dist/pairing/index.mjs"
+    },
+    "./routes": {
+      "types": "./dist/routes/index.d.mts",
+      "default": "./dist/routes/index.mjs"
+    },
+    "./stream": {
+      "types": "./dist/stream/index.d.mts",
+      "default": "./dist/stream/index.mjs"
+    },
+    "./envelope": {
+      "types": "./dist/envelope/index.d.mts",
+      "default": "./dist/envelope/index.mjs"
+    },
+    "./tunnels": {
+      "types": "./dist/tunnels/index.d.mts",
+      "default": "./dist/tunnels/index.mjs"
+    },
+    "./trace": {
+      "types": "./dist/trace/index.d.mts",
+      "default": "./dist/trace/index.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "scripts": {
+    "build": "tsdown",
+    "lint": "vp lint",
+    "fmt": "vp fmt",
+    "typecheck": "tsrs --noEmit",
+    "test": "vp test",
+    "e2e": "node test/e2e/run.ts",
+    "publint": "publint",
+    "check": "vp check && pnpm typecheck",
+    "ready": "vp fmt && pnpm build && pnpm check && pnpm test",
+    "prepare": "vp config"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "publint": "catalog:",
+    "tsdown": "catalog:",
+    "tsrs": "catalog:",
+    "typescript": "catalog:",
+    "vite-plus": "catalog:"
+  },
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "packageManager": "pnpm@12.16.1"
+}
