@@ -251,7 +251,8 @@ function isWireError(value: unknown): value is WireError {
   );
 }
 
-const validators: Record<Frame["t"], (frame: Fields) => boolean> = {
+// Typed by the unions, so a new frame type fails to compile until it has a validator here.
+const streamValidators: Record<StreamFrame["t"], (frame: Fields) => boolean> = {
   hello: (f) =>
     f.v === 1 &&
     isText(f.epoch) &&
@@ -284,6 +285,10 @@ const validators: Record<Frame["t"], (frame: Fields) => boolean> = {
     ((f.ok === true && !("error" in f)) || (f.ok === false && isWireError(f.error))),
   ping: (f) => isTime(f.ts),
   pong: (f) => isTime(f.ts),
+};
+
+const validators: Record<Frame["t"], (frame: Fields) => boolean> = {
+  ...streamValidators,
   "env-open": (f) =>
     f.v === 1 &&
     isText(f.sessionId) &&
@@ -302,6 +307,11 @@ export function isFrame(value: unknown): value is Frame {
   if (!isObject(value) || typeof value.t !== "string" || !Object.hasOwn(validators, value.t))
     return false;
   return validators[value.t as Frame["t"]](value);
+}
+
+/** True when `value` is a well-formed stream frame: what a `sealed` frame may carry. */
+export function isStreamFrame(value: unknown): value is StreamFrame {
+  return isFrame(value) && Object.hasOwn(streamValidators, value.t);
 }
 
 /**
