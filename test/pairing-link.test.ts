@@ -29,7 +29,7 @@ const payload: PairingLinkPayload = {
   ],
   machineThumbprint: "mt-0123456789abcdefghijklmnopqrstuvwxyzABCDEFG",
   secret: "s3cret_-value",
-  label: "Slimbook, é中😀",
+  label: "Laptop, é中😀",
 };
 
 function withFragment(value: unknown, base = "https://app.example/pair"): string {

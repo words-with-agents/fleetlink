@@ -59,7 +59,7 @@ async function link(authority: PairingAuthority, endpoint: RouteEndpoint = PRIVA
     endpoints: [endpoint],
     machineThumbprint: authority.machineThumbprint,
     secret: grant.secret,
-    label: "Slimbook",
+    label: "Laptop",
   };
   return { grant, payload, url: buildPairingLink({ base: "https://app.example/pair", payload }) };
 }
@@ -93,7 +93,7 @@ describe("redeemPairing on a private endpoint", () => {
       scopes: ["read", "send"],
       expiresAt: expect.any(Number),
       endpoints: [PRIVATE],
-      label: "Slimbook",
+      label: "Laptop",
     });
     const session = await authority.checkSession(credential.sessionId);
     expect(session).toMatchObject({ thumbprint: key.thumbprint, label: "Pixel" });
@@ -124,7 +124,7 @@ describe("redeemPairing on a private endpoint", () => {
       { target: payload, key: await createKeyPair(), routes: [loopbackRoute()], fetch },
       unusedSealTo,
     );
-    expect(credential.label).toBe("Slimbook");
+    expect(credential.label).toBe("Laptop");
   });
 
   it("refuses a link that does not parse", async () => {
