@@ -18,12 +18,12 @@ import {
   type SubscribeResult,
 } from "../shared/frames.ts";
 import type { WebSocketLike } from "../shared/socket.ts";
-import type { SpanRecorder } from "../shared/trace.ts";
+import type { ActiveSpan, Span, SpanRecorder } from "../shared/trace.ts";
 import { DEFAULTS, machineDeadlineMs } from "../shared/wire.ts";
 import { acceptChannel, type Channel } from "../envelope/index.ts";
 import type { AuthenticatedSession, PairingAuthority } from "../pairing/index.ts";
 import type { EventLog, LoggedEvent } from "./log.ts";
-import { parseTraceparent, spansFor, startSpan, type EndpointSpan } from "./spans.ts";
+import { formatTraceparent, parseTraceparent, startSpan } from "../trace/index.ts";
 import type { Action, Handlers, RequestContext, ScopesFor, SnapshotSource } from "./types.ts";
 
 export interface ConnectionDeps {
@@ -76,7 +76,7 @@ export function openConnection(
   deps: ConnectionDeps,
   socket: WebSocketLike,
   admission: Admission,
-  connectSpan: EndpointSpan,
+  connectSpan: ActiveSpan,
   onClose: (connection: Connection) => void,
 ): Connection {
   const { clock, log, pairing } = deps;
@@ -150,13 +150,14 @@ export function openConnection(
   };
 
   const timed = async <T>(
-    span: EndpointSpan,
+    span: ActiveSpan,
     name: string,
     attributes: Record<string, string>,
     context: Omit<RequestContext, "trace">,
     run: (context: RequestContext) => T | Promise<T>,
   ): Promise<T> => {
-    const handlerSpan = startSpan(deps.recorder, clock, {
+    const handlerSpan = startSpan(deps.recorder, {
+      clock,
       parent: span.context,
       hop: "handler",
       name,
@@ -182,7 +183,7 @@ export function openConnection(
   const subscribe = async (
     params: unknown,
     current: AuthenticatedSession,
-    span: EndpointSpan,
+    span: ActiveSpan,
     context: Omit<RequestContext, "trace">,
   ): Promise<Outcome> => {
     if (
@@ -230,7 +231,7 @@ export function openConnection(
             from,
             oldest: read?.oldest ?? log.oldest(topic),
             head: read?.head ?? log.head(topic),
-            trace: span.traceparent,
+            trace: formatTraceparent(span.context),
           });
         }
       }
@@ -243,7 +244,13 @@ export function openConnection(
           throw new FleetlinkError("not_found", `There is no topic ${JSON.stringify(topic)}.`);
         const seq = snapshot.seq ?? headBefore;
         subscription.lastSent = seq;
-        frames.push({ t: "snapshot", topic, seq, data: snapshot.data, trace: span.traceparent });
+        frames.push({
+          t: "snapshot",
+          topic,
+          seq,
+          data: snapshot.data,
+          trace: formatTraceparent(span.context),
+        });
       }
       span.annotate({ mode });
       return {
@@ -268,7 +275,7 @@ export function openConnection(
 
   const dispatch = async (
     frame: RequestFrame,
-    span: EndpointSpan,
+    span: ActiveSpan,
     signal: AbortSignal,
     deadline: number,
   ): Promise<Outcome> => {
@@ -312,7 +319,8 @@ export function openConnection(
   };
 
   const request = async (frame: RequestFrame) => {
-    const span = startSpan(deps.recorder, clock, {
+    const span = startSpan(deps.recorder, {
+      clock,
       parent: parseTraceparent(frame.trace),
       hop: "machine",
       name: "machine.request",
@@ -320,7 +328,13 @@ export function openConnection(
     });
     if (pending.has(frame.id)) {
       const error = new FleetlinkError("invalid_request", "A request with this id is pending.");
-      send(errorResponse(frame.id, error.toWire(span.context.traceId), span.traceparent));
+      send(
+        errorResponse(
+          frame.id,
+          error.toWire(span.context.traceId),
+          formatTraceparent(span.context),
+        ),
+      );
       span.end(error.code);
       return;
     }
@@ -340,12 +354,18 @@ export function openConnection(
           id: frame.id,
           ok: true,
           result: outcome.value.result,
-          trace: span.traceparent,
+          trace: formatTraceparent(span.context),
         });
         span.end("ok");
         outcome.value.after?.();
       } else {
-        send(errorResponse(frame.id, outcome.error.toWire(span.context.traceId), span.traceparent));
+        send(
+          errorResponse(
+            frame.id,
+            outcome.error.toWire(span.context.traceId),
+            formatTraceparent(span.context),
+          ),
+        );
         span.end(outcome.error.code);
       }
       return true;
@@ -399,7 +419,7 @@ export function openConnection(
       scopes: admitted.scopes,
       machine: pairing.machineThumbprint,
       heartbeatMs: deps.heartbeatMs,
-      trace: connectSpan.traceparent,
+      trace: formatTraceparent(connectSpan.context),
     });
     heartbeat = clock.setTimeout(tick, deps.heartbeatMs);
   };
@@ -496,4 +516,14 @@ export function openConnection(
     inbox = inbox.then(() => receive(event.data));
   });
   return connection;
+}
+
+/** The recorder's spans for a trace, or none when it has no recorder or throws. */
+function spansFor(recorder: SpanRecorder | undefined, traceId: string): readonly Span[] {
+  try {
+    return recorder?.byTrace(traceId) ?? [];
+  } catch {
+    // Same rule as recording: `trace.get` answers with what it can read.
+    return [];
+  }
 }

@@ -54,6 +54,8 @@ export interface PublishOptions {
   readonly signal?: AbortSignal;
   readonly trace?: SpanRecorder;
   readonly parentTrace?: TraceContext;
+  /** Called with the new endpoint each time it changes after `publish` resolved, e.g. when a quick tunnel restarts at a new URL. */
+  onEndpoint?(endpoint: RouteEndpoint): void;
 }
 
 /**

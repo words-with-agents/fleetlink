@@ -11,11 +11,11 @@ import { createInterface } from "node:readline";
 import type { Clock } from "../shared/clock.ts";
 import { systemClock } from "../shared/clock.ts";
 import { FleetlinkError } from "../shared/errors.ts";
-import { randomHex } from "../shared/hex.ts";
 import type { LoopbackOrigin, Route, RouteEndpoint } from "../shared/route.ts";
 import { ROUTE_IDS } from "../shared/route.ts";
-import type { SpanRecorder, TraceContext } from "../shared/trace.ts";
+import type { ActiveSpan, SpanRecorder, TraceContext } from "../shared/trace.ts";
 import { PATHS } from "../shared/wire.ts";
+import { newTrace, startSpan } from "../trace/index.ts";
 import type { BackoffOptions } from "../client/index.ts";
 import { assertLoopbackOrigin } from "../routes/loopback.ts";
 import { loopbackUrlHost, probeEndpoint } from "../routes/probe.ts";
@@ -266,6 +266,8 @@ export interface SuperviseTunnelOptions {
   /** Time between SIGTERM and SIGKILL on `stop`. Default 5000. */
   readonly stopGraceMs?: number;
   readonly onState?: (state: TunnelState) => void;
+  /** Each time the tunnel connects at a URL other than the one it last connected at, including the first. */
+  readonly onUrl?: (url: string) => void;
   /** Each output line, for the host's logs. The library logs nothing itself. */
   readonly onLine?: (line: string) => void;
   readonly clock?: Clock;
@@ -304,7 +306,7 @@ export function superviseTunnel(options: SuperviseTunnelOptions): TunnelSupervis
   const stopGraceMs = options.stopGraceMs ?? 5000;
   const { mode } = options;
   const token = mode.kind === "managed" ? mode.token : null;
-  const traceId = options.parentTrace?.traceId ?? randomHex(16);
+  const parent = options.parentTrace ?? newTrace();
 
   let state: TunnelState = "starting";
   let url: string | null = mode.kind === "managed" ? `https://${mode.hostname}` : null;
@@ -313,6 +315,7 @@ export function superviseTunnel(options: SuperviseTunnelOptions): TunnelSupervis
   let restartTimer: unknown = null;
   let exitsInARow = 0;
   let connectedAt: number | null = null;
+  let announcedUrl: string | null = null;
   const listeners = new Set<(state: TunnelState) => void>();
   const waiters = new Set<{ resolve(url: string): void; reject(error: unknown): void }>();
 
@@ -338,6 +341,11 @@ export function superviseTunnel(options: SuperviseTunnelOptions): TunnelSupervis
 
   const settleReady = () => {
     if (state !== "connected" || url === null) return;
+    if (url !== announcedUrl) {
+      const connectedUrl = url;
+      announcedUrl = connectedUrl;
+      guarded(() => options.onUrl?.(connectedUrl));
+    }
     for (const waiter of waiters) waiter.resolve(url);
     waiters.clear();
   };
@@ -375,34 +383,16 @@ export function superviseTunnel(options: SuperviseTunnelOptions): TunnelSupervis
     settleReady();
   };
 
-  const recordRun = (startMs: number, code: number | null, signal: string | null) => {
-    if (!options.trace) return;
-    try {
-      options.trace.record({
-        traceId,
-        spanId: randomHex(8),
-        parentId: options.parentTrace?.spanId ?? null,
-        hop: "route",
-        name: "route.cloudflared",
-        startMs,
-        endMs: Date.now(),
-        code: stopping || code === 0 ? "ok" : "tunnel_exited",
-        attributes: { mode: mode.kind, exitCode: code ?? -1, signal: signal ?? "none" },
-      });
-    } catch {
-      // Recording never changes what the tunnel does.
-    }
-  };
-
   const onExit = (
     exited: ChildProcess,
-    startMs: number,
+    span: ActiveSpan,
     code: number | null,
     signal: string | null,
   ) => {
     if (child !== exited) return;
     child = null;
-    recordRun(startMs, code, signal);
+    span.annotate({ exitCode: code ?? -1, signal: signal ?? "none" });
+    span.end(stopping || code === 0 ? "ok" : "tunnel_exited");
     if (mode.kind === "quick") url = null;
     const uptime = connectedAt === null ? 0 : clock.now() - connectedAt;
     connectedAt = null;
@@ -428,15 +418,20 @@ export function superviseTunnel(options: SuperviseTunnelOptions): TunnelSupervis
     const env = { ...process.env };
     delete env.TUNNEL_TOKEN;
     if (token) env.TUNNEL_TOKEN = token;
-    const startMs = Date.now();
+    const span = startSpan(options.trace, {
+      parent,
+      hop: "route",
+      name: "route.cloudflared",
+      attributes: { mode: mode.kind },
+    });
     const spawned = spawn(options.cloudflared, args, { env, stdio: ["ignore", "pipe", "pipe"] });
     child = spawned;
     for (const stream of [spawned.stdout, spawned.stderr]) {
       createInterface({ input: stream }).on("line", handleLine);
     }
     // A binary that cannot start reports `error` and may never report `close`.
-    spawned.once("error", () => onExit(spawned, startMs, null, null));
-    spawned.once("close", (code, signal) => onExit(spawned, startMs, code, signal));
+    spawned.once("error", () => onExit(spawned, span, null, null));
+    spawned.once("close", (code, signal) => onExit(spawned, span, code, signal));
   }
 
   guarded(() => options.onState?.("starting"));
@@ -521,17 +516,23 @@ async function publishTunnel(
   publishOptions: Parameters<NonNullable<Route["publish"]>>[1],
 ) {
   const cloudflared = typeof binary === "string" ? binary : await binary();
+  let publishedUrl: string | null = null;
   const supervisor = superviseTunnel({
     cloudflared,
     mode,
     backoff: options.backoff,
     onLine: options.onLine,
+    onUrl: (url) => {
+      if (publishedUrl === null || url === publishedUrl) return;
+      publishedUrl = url;
+      publishOptions?.onEndpoint?.(tunnelEndpoint(id, url));
+    },
     trace: publishOptions?.trace,
     parentTrace: publishOptions?.parentTrace,
   });
   try {
-    const url = await supervisor.ready({ signal: publishOptions?.signal });
-    return { endpoint: tunnelEndpoint(id, url), close: () => supervisor.stop() };
+    publishedUrl = await supervisor.ready({ signal: publishOptions?.signal });
+    return { endpoint: tunnelEndpoint(id, publishedUrl), close: () => supervisor.stop() };
   } catch (error) {
     await supervisor.stop();
     throw error;
