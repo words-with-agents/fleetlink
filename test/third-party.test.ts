@@ -90,8 +90,6 @@ beforeAll(async () => {
       }),
     },
     scopesFor: () => [],
-    // The device signs its DPoP proof for the URL it sees, the proxy's.
-    publishedOrigins: () => [proxy.url],
   });
   const listener = await endpoint.listen({ exposure: "public" });
   proxy = await startRecordingProxy({ target: listener.url });
@@ -102,6 +100,8 @@ beforeAll(async () => {
     wsUrl: `${proxy.url.replace("http", "ws")}/fleetlink/ws`,
     needsEnvelope: true,
   };
+  // The device signs its proof for the URL it sees, the proxy's.
+  endpoint.setEndpoints([published]);
   route = { ...loopbackRoute(), id: "tunnel", needsEnvelope: true };
   const grant = await authority.createGrant({ scopes: ["read"], label: "phone" });
   grantSecret = grant.secret;
@@ -180,7 +180,9 @@ describe("through a TLS-terminating third party", () => {
         (chunk) =>
           chunk.direction === "toMachine" && /^[A-Z]+ /u.test(chunk.bytes.toString("latin1")),
       )
-      .map((chunk) => chunk.bytes.toString("latin1").split("\r\n")[0]);
+      .map((chunk) => chunk.bytes.toString("latin1").split("\r\n")[0])
+      // A trace id is not a credential.
+      .map((line) => line?.replace(/\?traceparent=00-[0-9a-f]{32}-[0-9a-f]{16}-01/u, ""));
     expect(new Set(requests)).toEqual(
       new Set([
         "GET /.well-known/fleetlink HTTP/1.1",

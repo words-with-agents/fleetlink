@@ -210,6 +210,7 @@ describe("redeemPairing on an endpoint that needs the envelope", () => {
       snapshot: () => undefined,
       handlers: {},
       scopesFor: () => [],
+      endpoints: [PUBLIC],
     });
     const bodies: string[] = [];
     const answers: string[] = [];
