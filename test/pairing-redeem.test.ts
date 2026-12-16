@@ -1,0 +1,317 @@
+import { describe, expect, it } from "vite-plus/test";
+import { fromBase64Url, fromUtf8, toBase64Url, utf8 } from "../src/shared/encoding.ts";
+import { FleetlinkError } from "../src/shared/errors.ts";
+import type { KeyPair, PublicJwk } from "../src/shared/keys.ts";
+import type { Route, RouteEndpoint } from "../src/shared/route.ts";
+import type { SealedBox } from "../src/shared/wire.ts";
+import { createKeyPair, verifyProof } from "../src/identity/index.ts";
+import {
+  buildPairingLink,
+  createPairingAuthority,
+  type PairingAuthority,
+  type PairingLinkPayload,
+} from "../src/pairing/index.ts";
+import { redeemWith, type RedeemDeps } from "../src/pairing/redeem.ts";
+import { loopbackRoute } from "../src/routes/index.ts";
+import { createEventLog, createMachineEndpoint } from "../src/stream/index.ts";
+import { memoryRecorder } from "./stream-helpers.ts";
+
+const PRIVATE: RouteEndpoint = {
+  route: "loopback",
+  httpUrl: "http://127.0.0.1:4000",
+  wsUrl: "ws://127.0.0.1:4000/fleetlink/ws",
+  needsEnvelope: false,
+};
+const PUBLIC: RouteEndpoint = {
+  route: "test-tunnel",
+  httpUrl: "https://words.example.net",
+  wsUrl: "wss://words.example.net/fleetlink/ws",
+  needsEnvelope: true,
+};
+const tunnelRoute: Route = { ...loopbackRoute(), id: "test-tunnel", needsEnvelope: true };
+
+const unusedSealTo: RedeemDeps = {
+  sealTo: () => Promise.reject(new Error("a private endpoint must not seal")),
+};
+
+async function machine() {
+  const authority = await createPairingAuthority({ machineKey: await createKeyPair() });
+  const endpoint = createMachineEndpoint({
+    pairing: authority,
+    log: createEventLog(),
+    snapshot: () => undefined,
+    handlers: {},
+    scopesFor: () => [],
+  });
+  const requests: Request[] = [];
+  const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const request = new Request(input, init);
+    requests.push(request.clone());
+    return endpoint.fetch(request);
+  }) as typeof globalThis.fetch;
+  return { authority, fetch, requests };
+}
+
+async function link(authority: PairingAuthority, endpoint: RouteEndpoint = PRIVATE) {
+  const grant = await authority.createGrant({ scopes: ["read", "send"] });
+  const payload: PairingLinkPayload = {
+    v: 1,
+    endpoints: [endpoint],
+    machineThumbprint: authority.machineThumbprint,
+    secret: grant.secret,
+    label: "Slimbook",
+  };
+  return { grant, payload, url: buildPairingLink({ base: "https://app.example/pair", payload }) };
+}
+
+async function failure(promise: Promise<unknown>): Promise<FleetlinkError> {
+  try {
+    await promise;
+  } catch (error) {
+    if (error instanceof FleetlinkError) return error;
+    throw error;
+  }
+  throw new Error("expected a rejection");
+}
+
+describe("redeemPairing on a private endpoint", () => {
+  it("checks the machine and redeems with a DPoP proof for a credential bound to the key", async () => {
+    const { authority, fetch, requests } = await machine();
+    const key = await createKeyPair();
+    const recorder = memoryRecorder();
+    const { url } = await link(authority);
+    const credential = await redeemWith(
+      { target: url, key, routes: [loopbackRoute()], fetch, label: "Pixel", trace: recorder },
+      unusedSealTo,
+    );
+
+    expect(credential).toEqual({
+      v: 1,
+      machine: { thumbprint: authority.machineThumbprint, jwk: authority.machineKey.publicJwk },
+      sessionId: expect.any(String),
+      accessToken: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
+      scopes: ["read", "send"],
+      expiresAt: expect.any(Number),
+      endpoints: [PRIVATE],
+      label: "Slimbook",
+    });
+    const session = await authority.checkSession(credential.sessionId);
+    expect(session).toMatchObject({ thumbprint: key.thumbprint, label: "Pixel" });
+
+    const redeem = requests.find((request) => request.method === "POST")!;
+    expect(redeem.url).toBe(`${PRIVATE.httpUrl}/fleetlink/redeem`);
+    expect(await redeem.json()).toEqual({ secret: expect.any(String), label: "Pixel" });
+    expect(redeem.headers.get("content-type")).toBe("application/json");
+    const proof = await verifyProof({
+      proof: redeem.headers.get("dpop"),
+      method: "POST",
+      url: redeem.url,
+    });
+    expect(proof).toMatchObject({ ok: true, thumbprint: key.thumbprint });
+
+    const [pair] = recorder.spans.filter((span) => span.name === "client.pair");
+    expect(pair).toMatchObject({ hop: "client", code: "ok", parentId: null });
+    expect(pair!.attributes).toEqual({ session: credential.sessionId });
+    const probe = recorder.spans.find((span) => span.name === "route.probe");
+    expect(probe).toMatchObject({ traceId: pair!.traceId, parentId: pair!.spanId });
+    expect(redeem.headers.get("traceparent")).toBe(`00-${pair!.traceId}-${pair!.spanId}-01`);
+  });
+
+  it("takes a parsed payload as well as a link", async () => {
+    const { authority, fetch } = await machine();
+    const { payload } = await link(authority);
+    const credential = await redeemWith(
+      { target: payload, key: await createKeyPair(), routes: [loopbackRoute()], fetch },
+      unusedSealTo,
+    );
+    expect(credential.label).toBe("Slimbook");
+  });
+
+  it("refuses a link that does not parse", async () => {
+    const error = await failure(
+      redeemWith(
+        { target: "https://app.example/pair#nothing", key: await createKeyPair(), routes: [] },
+        unusedSealTo,
+      ),
+    );
+    expect(error.code).toBe("invalid_link");
+  });
+
+  it("refuses a machine whose key is not the one the link names", async () => {
+    const { fetch } = await machine();
+    const { authority: other } = await machine();
+    const { payload } = await link(other);
+    const error = await failure(
+      redeemWith(
+        { target: payload, key: await createKeyPair(), routes: [loopbackRoute()], fetch },
+        unusedSealTo,
+      ),
+    );
+    expect(error.code).toBe("machine_mismatch");
+  });
+
+  it("refuses a descriptor that claims the right thumbprint with another key", async () => {
+    const { authority } = await machine();
+    const impostor = await createKeyPair();
+    const { payload } = await link(authority);
+    const posts: string[] = [];
+    const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === "POST") posts.push(new Request(input).url);
+      return Response.json({
+        v: 1,
+        machineJwk: impostor.publicJwk,
+        machineThumbprint: authority.machineThumbprint,
+        exposure: "private",
+      });
+    }) as typeof globalThis.fetch;
+    const error = await failure(
+      redeemWith(
+        { target: payload, key: await createKeyPair(), routes: [loopbackRoute()], fetch },
+        unusedSealTo,
+      ),
+    );
+    expect(error.code).toBe("machine_mismatch");
+    expect(posts).toEqual([]);
+  });
+
+  it("rethrows the machine's coded error with its trace id", async () => {
+    const { authority, fetch } = await machine();
+    const recorder = memoryRecorder();
+    const { payload } = await link(authority);
+    const input = { target: payload, routes: [loopbackRoute()], fetch, trace: recorder };
+    await redeemWith({ ...input, key: await createKeyPair() }, unusedSealTo);
+    const error = await failure(redeemWith({ ...input, key: await createKeyPair() }, unusedSealTo));
+    expect(error.code).toBe("grant_invalid");
+    expect(error.traceId).toMatch(/^[0-9a-f]{32}$/);
+    expect(recorder.spans.filter((span) => span.name === "client.pair").at(-1)).toMatchObject({
+      traceId: error.traceId,
+      code: "grant_invalid",
+    });
+  });
+
+  it("fails with no_route when no route can reach an endpoint", async () => {
+    const { authority, fetch } = await machine();
+    const { payload } = await link(authority);
+    const error = await failure(
+      redeemWith({ target: payload, key: await createKeyPair(), routes: [], fetch }, unusedSealTo),
+    );
+    expect(error.code).toBe("no_route");
+  });
+});
+
+describe("redeemPairing on an endpoint that needs the envelope", () => {
+  /** Stands in for `sealTo`: the box carries the plaintext, so the test can read what was sealed. */
+  function fakeEnvelope() {
+    const sealedTo: PublicJwk[] = [];
+    const deps: RedeemDeps = {
+      async sealTo(machineJwk, bytes) {
+        sealedTo.push(machineJwk);
+        const box: SealedBox = { v: 1, epk: machineJwk, iv: "request", ct: toBase64Url(bytes) };
+        return {
+          box,
+          openReply: async (reply) => {
+            expect(reply.iv).toBe("reply");
+            return fromBase64Url(reply.ct);
+          },
+        };
+      },
+    };
+    return { deps, sealedTo };
+  }
+
+  function publicMachine(authority: PairingAuthority) {
+    const bodies: unknown[] = [];
+    const headers: Headers[] = [];
+    const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const request = new Request(input, init);
+      if (request.method === "GET") {
+        return Response.json({
+          v: 1,
+          machineJwk: authority.machineKey.publicJwk,
+          machineThumbprint: authority.machineThumbprint,
+          exposure: "public",
+        });
+      }
+      const body = (await request.json()) as { sealed: SealedBox };
+      bodies.push(body);
+      headers.push(request.headers);
+      const plain = JSON.parse(fromUtf8(fromBase64Url(body.sealed.ct)));
+      const result = await authority.redeem({
+        secret: plain.secret,
+        proof: plain.proof,
+        method: "POST",
+        url: plain.htu,
+        label: plain.label,
+      });
+      const answer = {
+        sessionId: result.session.sessionId,
+        accessToken: result.accessToken,
+        tokenType: "DPoP",
+        scopes: result.session.scopes,
+        expiresAt: result.session.expiresAt,
+      };
+      const ct = toBase64Url(utf8(JSON.stringify(answer)));
+      return Response.json({ sealed: { ...body.sealed, iv: "reply", ct } });
+    }) as typeof globalThis.fetch;
+    return { fetch, bodies, headers };
+  }
+
+  it("seals the secret and the proof to the machine key and opens the sealed answer", async () => {
+    const { authority } = await machine();
+    const key: KeyPair = await createKeyPair();
+    const { url } = await link(authority, PUBLIC);
+    const { deps, sealedTo } = fakeEnvelope();
+    const { fetch, bodies, headers } = publicMachine(authority);
+
+    const credential = await redeemWith(
+      { target: url, key, routes: [tunnelRoute], fetch, label: "Pixel" },
+      deps,
+    );
+
+    expect(sealedTo).toEqual([authority.machineKey.publicJwk]);
+    expect(bodies).toHaveLength(1);
+    expect(Object.keys(bodies[0] as object)).toEqual(["sealed"]);
+    expect(headers[0]!.get("dpop")).toBeNull();
+    const plain = JSON.parse(
+      fromUtf8(fromBase64Url((bodies[0] as { sealed: SealedBox }).sealed.ct)),
+    );
+    expect(plain).toEqual({
+      secret: expect.any(String),
+      label: "Pixel",
+      proof: expect.any(String),
+      htu: `${PUBLIC.httpUrl}/fleetlink/redeem`,
+    });
+    expect(await verifyProof({ proof: plain.proof, method: "POST", url: plain.htu })).toMatchObject(
+      { ok: true, thumbprint: key.thumbprint },
+    );
+    expect(credential).toMatchObject({
+      machine: { thumbprint: authority.machineThumbprint },
+      scopes: ["read", "send"],
+      endpoints: [PUBLIC],
+    });
+    expect(await authority.checkSession(credential.sessionId)).toMatchObject({
+      thumbprint: key.thumbprint,
+    });
+  });
+
+  it("refuses an answer that is not sealed", async () => {
+    const { authority } = await machine();
+    const { payload } = await link(authority, PUBLIC);
+    const fetch = (async (_: string | URL | Request, init?: RequestInit) =>
+      init?.method === "POST"
+        ? Response.json({ sessionId: "s", accessToken: "t", tokenType: "DPoP" })
+        : Response.json({
+            v: 1,
+            machineJwk: authority.machineKey.publicJwk,
+            machineThumbprint: authority.machineThumbprint,
+            exposure: "public",
+          })) as typeof globalThis.fetch;
+    const error = await failure(
+      redeemWith(
+        { target: payload, key: await createKeyPair(), routes: [tunnelRoute], fetch },
+        fakeEnvelope().deps,
+      ),
+    );
+    expect(error.code).toBe("envelope_required");
+  });
+});
