@@ -173,7 +173,7 @@ Wire protocol v1 is in [`CONTRACT.md`](https://github.com/words-with-agents/flee
 
 ## Routes
 
-Tunnels require `endpoint.listen({ exposure: "public" })`. Probes reject private listeners on envelope routes. Tailscale needs login, MagicDNS, HTTPS and Serve.
+Tunnels require `endpoint.listen({ exposure: "public" })`. Envelope route probes reject private listeners. Run Tailscale logged in with MagicDNS, HTTPS and Serve.
 
 | Route            | Reach                                        | TLS and visible metadata                                                                                             |
 | ---------------- | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
