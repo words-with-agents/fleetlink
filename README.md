@@ -1,39 +1,82 @@
 # fleetlink
 
-fleetlink lets a device such as a phone or a browser tab reach a machine of yours. The device pairs once from a one-time link, then holds a scoped session bound to its own key. It talks to the machine over loopback, Tailscale or a Cloudflare tunnel. The stream replays the events a device missed while it was away, and one trace id follows a request across every hop. Where someone else's server carries the traffic, the stream is encrypted end to end.
+Connect a browser or Node device to a machine, using a WebCrypto encrypted envelope over third-party relays.
 
-TypeScript, no runtime dependencies, WebCrypto only. The machine side runs on Node 22.20 or later. The device side runs in browsers and on Node.
+- TypeScript, WebCrypto only, zero runtime dependencies and browser-safe device entries.
+- Your app supplies the pairing page and credential storage.
 
-## Status
+Pre-release `0.0.1` (API can change). Machines require Node.js 22.20+.
 
-This is pre-release software, version 0.0.0. The API can still change.
+## Pair over loopback
 
-| Part                                                 | State                                                                                                                    |
-| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| Pairing, sessions, DPoP, the stream, replay, tracing | Unit tests, plus an end-to-end run over loopback in CI                                                                   |
-| The encrypted envelope for tunnels                   | Unit tests and a run through a recording proxy in CI. Its cryptography has had no outside review                         |
-| Quick tunnels (`*.trycloudflare.com`)                | Unit tests with a fake cloudflared; the live leg `pnpm e2e --route=quick-tunnel` is manual                               |
-| Managed tunnels on your own Cloudflare zone          | Tested only against a fake Cloudflare API; the live leg `pnpm e2e --route=managed-tunnel` needs an account and is manual |
-| Tailscale                                            | Unit tests with a fake CLI; the live leg `pnpm e2e --route=tailscale` needs a tailnet and is manual                      |
+Start an npm project with `{}` in `package.json`.
 
-## Entries
+1. Install `fleetlink`.
 
-| Import               | Runs in          | What                                                            |
-| -------------------- | ---------------- | --------------------------------------------------------------- |
-| `fleetlink/stream`   | Node and browser | the event log, the machine endpoint, the device's `connect`     |
-| `fleetlink/pairing`  | Node and browser | pairing links, grants, sessions, `redeemPairing`, file stores   |
-| `fleetlink/routes`   | Node and browser | loopback, Tailscale and tunnel routes, route choice             |
-| `fleetlink/identity` | Node and browser | key pairs, thumbprints, DPoP proofs                             |
-| `fleetlink/trace`    | Node and browser | spans and `traceparent`                                         |
-| `fleetlink/envelope` | Node and browser | the encrypted channel                                           |
-| `fleetlink/tunnels`  | Node             | installing and supervising cloudflared, managed tunnel accounts |
-| `fleetlink`          | Node and browser | shared types, constants and `FleetlinkError`                    |
+```sh
+npm install fleetlink
+```
 
-`CONTRACT.md` describes the wire protocol.
+2. Save `hello.mjs`. A route reaches a machine (loopback stays local). Redeeming an in-memory one-time grant creates a key-bound session with its scopes. Default storage is in memory, and both `close()` calls stop listeners, reconnects and pending requests.
+
+```js
+import { createKeyPair } from "fleetlink/identity";
+import { createPairingAuthority, redeemPairing } from "fleetlink/pairing";
+import { loopbackRoute } from "fleetlink/routes";
+import { connect, createEventLog, createMachineEndpoint } from "fleetlink/stream";
+
+const pairing = await createPairingAuthority({ machineKey: await createKeyPair() });
+const endpoint = createMachineEndpoint({
+  pairing,
+  log: createEventLog(),
+  snapshot: () => ({ data: [] }),
+  handlers: { echo: (text) => text },
+  scopesFor: () => ["echo"],
+});
+const listener = await endpoint.listen();
+const route = loopbackRoute();
+const { endpoint: address } = await route.publish(listener.origin);
+endpoint.setEndpoints([address]);
+const grant = await pairing.createGrant({ scopes: ["echo"] });
+const target = {
+  v: 1,
+  endpoints: [address],
+  machineThumbprint: pairing.machineThumbprint,
+  secret: grant.secret,
+};
+const key = await createKeyPair();
+const routes = [route];
+const credential = await redeemPairing({ target, key, routes });
+const connection = connect({ credential, key, routes });
+try {
+  console.log(await connection.request("echo", "hello"));
+} finally {
+  connection.close();
+  await endpoint.close();
+}
+```
+
+3. Run it.
+
+```sh
+node hello.mjs
+```
+
+4. Check the output.
+
+```text [Output]
+hello
+```
+
+Next: split the server in [Machine](#machine) and client in [Browser](#browser).
+
+```text
+Run only the local loopback hello.mjs example in https://github.com/words-with-agents/fleetlink#readme and show its output without printing any pairing link or credential.
+```
 
 ## Machine
 
-The machine keeps its key and pairing state in files, serves an endpoint on loopback, publishes it on a route and prints a pairing link.
+Run one process per `pairing.json`. Use `loadMachineKey` (creates if absent) and `filePairingStore` for grants, sessions and unexpired proofs. Default `endpoint.listen()` opens a private free-port loopback listener. Call `setEndpoints` after publishing and on route changes. Set `allowedOrigins` for CORS, while `scopesFor` enforces access (naming `read` does not restrict `send`).
 
 ```ts
 import {
@@ -63,7 +106,7 @@ const endpoint = createMachineEndpoint({
 const listener = await endpoint.listen();
 
 // To reach it from elsewhere: tailscaleRoute() from fleetlink/routes,
-// or quickTunnelRoute({ cloudflared }) from fleetlink/tunnels.
+// or quickTunnelRoute({ cloudflared }) from fleetlink/tunnels with endpoint.listen({ exposure: "public" }).
 const route = loopbackRoute();
 const published = await route.publish!(listener.origin);
 endpoint.setEndpoints([published.endpoint]);
@@ -81,9 +124,11 @@ const link = buildPairingLink({
 console.log(`Open on the device: ${link}`);
 ```
 
+The `buildPairingLink` fragment holds v1 endpoints, thumbprint, one-use secret and optional label. Protect that link.
+
 ## Browser
 
-The page opened from the link pairs, then subscribes and sends a request. Keep `key` and `credential` (IndexedDB can hold the key) to reconnect later without pairing again.
+Supply your page and origin for `https://app.example/pair`. Reuse the P-256 `key` and `credential` (session ID, token, expiry, scopes, machine identity, endpoints, optional label) to reconnect. Device-only `tunnelRoute("quick-tunnel")` probes tunnels, and `connect` starts immediately.
 
 ```ts
 import { createKeyPair } from "fleetlink/identity";
@@ -101,30 +146,57 @@ connection.subscribe("chat", (message) => messages.push(message));
 await connection.request("send", { text: "hello" });
 ```
 
-`test/readme.test.ts` runs both examples against each other.
+In Node, `test/readme.test.ts` injects `location.href` to run both blocks and check the link, snapshot and `chat` event.
 
-Chrome asks the user before a public site reaches loopback or a tailnet address. A probe waits up to 30 seconds for that answer. `networkPermission(endpoint.httpUrl)` from `fleetlink/routes` returns the permission, so a page can tell the user to choose Allow, or explain a `denied` state. It returns null in browsers without the permission.
-
-## Routes
-
-| Route            | Reaches the machine from     | Who can read the traffic                                                                                                    |
-| ---------------- | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `loopback`       | the same machine             | the device and the machine; plain HTTP on loopback                                                                          |
-| `tailscale`      | devices on your tailnet      | the device and the machine; WireGuard between them and TLS that ends on the machine                                         |
-| `quick-tunnel`   | anywhere, no account         | Cloudflare ends TLS and sees request lines, sizes, timing and the session id. App data, grant secrets and tokens are sealed |
-| `managed-tunnel` | anywhere, on your own domain | the same as a quick tunnel, on your Cloudflare account                                                                      |
+Chrome may prompt before public pages reach private networks. Non-envelope routes give `prompt` at least `30000` ms after querying (or a longer timeout). Changes restart the `2500` ms default. Call `await networkPermission(endpoint.httpUrl)` for `granted`, `denied`, `prompt` or `null`.
 
 ## Security model
 
-- The pairing link carries the machine's key thumbprint and a one-time grant secret. The device refuses a machine whose key differs.
-- The device has its own P-256 key, non-extractable in browsers. Its access token is bound to that key with DPoP, so a copied token is useless without the key.
-- Each grant carries scopes, and revoking a session closes its socket at once.
-- On loopback and Tailscale, a socket opens with a one-time ticket. Through a tunnel no ticket is issued: the redeem is sealed to the machine's key, and every frame after a signed ECDH handshake is sealed with AES-GCM and a counter. A changed, dropped, replayed or reordered frame ends the connection with a stable error code.
-- Secrets never reach a log, a span or an error message.
+- **Replay and tracing:** Logs retain `1000` events per topic by default. Reconnects replay after a valid cursor, sending a `gap` then snapshot on out-of-range cursors or bad epochs. Traces propagate without a recorder. Pass handler traces to `log.append` to link hops.
+- **Keys and revocation:** Devices reject machine thumbprint mismatches. New keys are non-extractable unless `extractable: true` or imported as private JWK. Private sockets spend a one-time ticket obtained via token and key-bound DPoP proof. Session revocation closes sockets with `session_revoked`, and revoking a grant revokes its sessions.
+- **Envelopes and logs:** Public listeners expose no tickets. Redemption seals grants and proofs to the machine key. Signed ephemeral ECDH derives AES-256-GCM keys (HKDF-SHA256) with per-direction counters. Altered, replayed or reordered frames close connections, and dropped frames surface on the next frame. Keep secrets out of logs, span attributes (preserved) and host errors (sent unchanged).
+
+## Entries
+
+Wire protocol v1 is in [`CONTRACT.md`](https://github.com/words-with-agents/fleetlink/blob/main/CONTRACT.md).
+
+| Import               | Purpose and Node-only APIs                                                              |
+| -------------------- | --------------------------------------------------------------------------------------- |
+| `fleetlink/stream`   | Event log, endpoint, `connect` (Node: `listen`, `handleUpgrade`)                        |
+| `fleetlink/pairing`  | Links, grants, sessions, `redeemPairing` (Node: `filePairingStore`, `loadMachineKey`)   |
+| `fleetlink/routes`   | Loopback, Tailscale, device tunnels, selection (Node: `tailscaleRoute().publish` + CLI) |
+| `fleetlink/identity` | Key pairs, thumbprints, DPoP proofs                                                     |
+| `fleetlink/trace`    | Trace contexts, W3C `traceparent`, spans                                                |
+| `fleetlink/envelope` | Encrypted channel                                                                       |
+| `fleetlink/tunnels`  | Node only: `cloudflared`, tunnel publishing, managed allocator                          |
+| `fleetlink`          | Shared types, constants, `FleetlinkError`                                               |
+
+## Routes
+
+Tunnels require `endpoint.listen({ exposure: "public" })` as probes reject private envelope listeners. Tailscale needs a running, logged-in node with MagicDNS, HTTPS and Serve.
+
+| Route            | Reach                                        | TLS and visible metadata                                                                                             |
+| ---------------- | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `loopback`       | Same machine                                 | Plain `http`/`ws`                                                                                                    |
+| `tailscale`      | Your tailnet                                 | WireGuard, TLS ends on machine (`https`/`wss`)                                                                       |
+| `quick-tunnel`   | Anywhere (`*.trycloudflare.com`, no account) | Cloudflare ends TLS, sees request lines (trace), handshake, session ID, sizes, timing (data, secrets, tokens sealed) |
+| `managed-tunnel` | Anywhere (your Cloudflare base domain)       | Same as `quick-tunnel`                                                                                               |
+
+## Status
+
+Cryptography has had no external review.
+
+| Area            | State                                                                                                            |
+| --------------- | ---------------------------------------------------------------------------------------------------------------- |
+| Core, loopback  | CI unit tests and `pnpm e2e --route=loopback` (pairing, replay, restart, ticket/proof replay, deadline, tracing) |
+| Envelope        | CI unit tests and `pnpm e2e --route=third-party` (recording proxy verifies hidden secrets)                       |
+| Quick tunnels   | Fake `cloudflared` unit tests, manual `pnpm e2e --route=quick-tunnel`                                            |
+| Managed tunnels | Fake Cloudflare API tests, manual `pnpm e2e --route=managed-tunnel` (needs account)                              |
+| Tailscale       | Fake CLI tests, manual `pnpm e2e --route=tailscale` (checks live Serve)                                          |
 
 ## Credits
 
-Parts of fleetlink are derived from [T3 Code](https://github.com/pingdotgg/t3code), Copyright (c) 2026 T3 Tools Inc., under the MIT License. `NOTICE` lists the files and what each takes from it.
+Parts of fleetlink are derived from [T3 Code](https://github.com/pingdotgg/t3code), Copyright (c) 2026 T3 Tools Inc., under the MIT License. The `NOTICE` file lists the derived files and what each takes from it.
 
 ## License
 
