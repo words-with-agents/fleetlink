@@ -5,7 +5,7 @@ Connect a browser or Node device to a machine, using a WebCrypto encrypted envel
 - TypeScript, WebCrypto only, zero runtime dependencies and browser-safe device entries.
 - Your app supplies the pairing page and credential storage.
 
-Pre-release `0.0.1` (API can change). Machines require Node.js 22.20+.
+Pre-release `0.0.1` (API can change). Node.js requires 22.20+.
 
 ## Pair over loopback
 
@@ -17,7 +17,7 @@ Start an npm project with `{}` in `package.json`.
 npm install fleetlink
 ```
 
-2. Save `hello.mjs`. A route reaches a machine (loopback stays local). Redeeming an in-memory one-time grant creates a key-bound session with its scopes. Default storage is in memory, and both `close()` calls stop listeners, reconnects and pending requests.
+2. Save `hello.mjs`. A route reaches a machine (loopback stays local). Redeeming a one-use grant binds its scopes (permissions) to a device-key session. Pairing defaults to memory. `connection.close()` stops retries and rejects pending requests. `endpoint.close()` stops listeners and sockets.
 
 ```js
 import { createKeyPair } from "fleetlink/identity";
@@ -76,7 +76,7 @@ Run only the local loopback hello.mjs example in https://github.com/words-with-a
 
 ## Machine
 
-Run one process per `pairing.json`. Use `loadMachineKey` (creates if absent) and `filePairingStore` for grants, sessions and unexpired proofs. Default `endpoint.listen()` opens a private free-port loopback listener. Call `setEndpoints` after publishing and on route changes. Set `allowedOrigins` for CORS, while `scopesFor` enforces access (naming `read` does not restrict `send`).
+Run one process per `pairing.json`. `loadMachineKey` creates missing keys. `filePairingStore` persists grants, sessions and unexpired ticket proofs. `listen()` defaults to private loopback on a free port. Call `setEndpoints` after publication and changes, before private probes. Set `allowedOrigins` for CORS. `scopesFor` requires every returned scope. Here `read` permits `send`.
 
 ```ts
 import {
@@ -124,11 +124,11 @@ const link = buildPairingLink({
 console.log(`Open on the device: ${link}`);
 ```
 
-The `buildPairingLink` fragment holds v1 endpoints, thumbprint, one-use secret and optional label. Protect that link.
+Protect the link. Its v1 fragment carries endpoints, machine thumbprint, one-use secret and optional machine label.
 
 ## Browser
 
-Supply your page and origin for `https://app.example/pair`. Reuse the P-256 `key` and `credential` (session ID, token, expiry, scopes, machine identity, endpoints, optional label) to reconnect. Device-only `tunnelRoute("quick-tunnel")` probes tunnels, and `connect` starts immediately.
+Supply the page and origin for `https://app.example/pair`. Reuse the P-256 key and valid credential (session ID, token, expiry, scopes, machine identity, endpoints, optional machine label). Save `onEndpoints` updates. Device-only `tunnelRoute("quick-tunnel")` probes. `connect` starts immediately.
 
 ```ts
 import { createKeyPair } from "fleetlink/identity";
@@ -146,21 +146,21 @@ connection.subscribe("chat", (message) => messages.push(message));
 await connection.request("send", { text: "hello" });
 ```
 
-In Node, `test/readme.test.ts` injects `location.href` to run both blocks and check the link, snapshot and `chat` event.
+`test/readme.test.ts` injects the link as `location.href` in Node, checking snapshot and event.
 
-Chrome may prompt before public pages reach private networks. Non-envelope routes give `prompt` at least `30000` ms after querying (or a longer timeout). Changes restart the `2500` ms default. Call `await networkPermission(endpoint.httpUrl)` for `granted`, `denied`, `prompt` or `null`.
+Chrome may prompt on public-to-private requests. Import `networkPermission` from `fleetlink/routes`. `(await networkPermission(credential.endpoints[0].httpUrl))?.state` gives `granted`, `denied` or `prompt`. `networkPermission` returns `null` if unavailable. Non-envelope probes allow `prompt` at least `30000` ms after querying. Changes restart the configured timeout (default `2500` ms).
 
 ## Security model
 
-- **Replay and tracing:** Logs retain `1000` events per topic by default. Reconnects replay after a valid cursor, sending a `gap` then snapshot on out-of-range cursors or bad epochs. Traces propagate without a recorder. Pass handler traces to `log.append` to link hops.
-- **Keys and revocation:** Devices reject machine thumbprint mismatches. New keys are non-extractable unless `extractable: true` or imported as private JWK. Private sockets spend a one-time ticket obtained via token and key-bound DPoP proof. Session revocation closes sockets with `session_revoked`, and revoking a grant revokes its sessions.
-- **Envelopes and logs:** Public listeners expose no tickets. Redemption seals grants and proofs to the machine key. Signed ephemeral ECDH derives AES-256-GCM keys (HKDF-SHA256) with per-direction counters. Altered, replayed or reordered frames close connections, and dropped frames surface on the next frame. Keep secrets out of logs, span attributes (preserved) and host errors (sent unchanged).
+- **Replay and tracing:** Logs retain `1000` events/topic by default. Reconnects replay after a cursor (sequence and log epoch). Successful subscriptions get `gap` then snapshot for out-of-range sequences or positive sequences with missing/mismatched epochs. Traces propagate without a recorder. Pass handler traces to `log.append` to link hops.
+- **Keys and revocation:** Devices reject machine thumbprint mismatches. New keys are non-extractable unless `extractable: true` or imported as private JWK. Private sockets spend a one-use ticket via token and key-bound DPoP proof. Session revocation closes sockets with `session_revoked`, and revoking a grant revokes its sessions.
+- **Envelopes and logs:** Public listeners expose no tickets. Public redemption seals grants and proofs to the machine key and seals replies. Signed ephemeral ECDH derives AES-256-GCM keys (HKDF-SHA256) with per-direction counters. Altered, replayed or reordered frames close connections, and dropped frames surface on the next frame. Keep secrets out of logs, span attributes (preserved) and host errors (sent unchanged).
 
 ## Entries
 
 Wire protocol v1 is in [`CONTRACT.md`](https://github.com/words-with-agents/fleetlink/blob/main/CONTRACT.md).
 
-| Import               | Purpose and Node-only APIs                                                              |
+| Import               | Purpose (Node-only APIs)                                                                |
 | -------------------- | --------------------------------------------------------------------------------------- |
 | `fleetlink/stream`   | Event log, endpoint, `connect` (Node: `listen`, `handleUpgrade`)                        |
 | `fleetlink/pairing`  | Links, grants, sessions, `redeemPairing` (Node: `filePairingStore`, `loadMachineKey`)   |
@@ -168,31 +168,31 @@ Wire protocol v1 is in [`CONTRACT.md`](https://github.com/words-with-agents/flee
 | `fleetlink/identity` | Key pairs, thumbprints, DPoP proofs                                                     |
 | `fleetlink/trace`    | Trace contexts, W3C `traceparent`, spans                                                |
 | `fleetlink/envelope` | Encrypted channel                                                                       |
-| `fleetlink/tunnels`  | Node only: `cloudflared`, tunnel publishing, managed allocator                          |
+| `fleetlink/tunnels`  | Node: `cloudflared`, tunnel publishing, managed allocator                               |
 | `fleetlink`          | Shared types, constants, `FleetlinkError`                                               |
 
 ## Routes
 
-Tunnels require `endpoint.listen({ exposure: "public" })` as probes reject private envelope listeners. Tailscale needs a running, logged-in node with MagicDNS, HTTPS and Serve.
+Tunnels require `endpoint.listen({ exposure: "public" })`. Probes reject private listeners on envelope routes. Tailscale needs login, MagicDNS, HTTPS and Serve.
 
 | Route            | Reach                                        | TLS and visible metadata                                                                                             |
 | ---------------- | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
 | `loopback`       | Same machine                                 | Plain `http`/`ws`                                                                                                    |
 | `tailscale`      | Your tailnet                                 | WireGuard, TLS ends on machine (`https`/`wss`)                                                                       |
 | `quick-tunnel`   | Anywhere (`*.trycloudflare.com`, no account) | Cloudflare ends TLS, sees request lines (trace), handshake, session ID, sizes, timing (data, secrets, tokens sealed) |
-| `managed-tunnel` | Anywhere (your Cloudflare base domain)       | Same as `quick-tunnel`                                                                                               |
+| `managed-tunnel` | Anywhere (your Cloudflare domain)            | Same                                                                                                                 |
 
 ## Status
 
-Cryptography has had no external review.
+No external crypto review. Run e2e in a source checkout.
 
-| Area            | State                                                                                                            |
-| --------------- | ---------------------------------------------------------------------------------------------------------------- |
-| Core, loopback  | CI unit tests and `pnpm e2e --route=loopback` (pairing, replay, restart, ticket/proof replay, deadline, tracing) |
-| Envelope        | CI unit tests and `pnpm e2e --route=third-party` (recording proxy verifies hidden secrets)                       |
-| Quick tunnels   | Fake `cloudflared` unit tests, manual `pnpm e2e --route=quick-tunnel`                                            |
-| Managed tunnels | Fake Cloudflare API tests, manual `pnpm e2e --route=managed-tunnel` (needs account)                              |
-| Tailscale       | Fake CLI tests, manual `pnpm e2e --route=tailscale` (checks live Serve)                                          |
+| Area            | State                                                                                                                                                                                           |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Core, loopback  | CI unit tests, `pnpm e2e --route=loopback` (pairing, replay, restart, ticket/proof replay, deadline, tracing)                                                                                   |
+| Envelope        | CI unit tests, `pnpm e2e --route=third-party` (recording proxy verifies hidden secrets)                                                                                                         |
+| Quick tunnels   | Fake `cloudflared` tests, manual `pnpm e2e --route=quick-tunnel`                                                                                                                                |
+| Managed tunnels | Fake API tests. Manual `pnpm e2e --route=managed-tunnel` provisions a real tunnel with [Cloudflare settings](https://github.com/words-with-agents/fleetlink/blob/main/test/e2e/run.ts#L85-L91). |
+| Tailscale       | Fake CLI tests, manual `pnpm e2e --route=tailscale` (checks live Serve)                                                                                                                         |
 
 ## Credits
 
