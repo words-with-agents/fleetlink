@@ -1,6 +1,6 @@
 {
   "name": "fleetlink",
-  "version": "0.0.0",
+  "version": "0.0.1",
   "description": "Reach a machine of yours from anywhere: pair a device once, then a scoped, traced event stream over loopback, Tailscale or a Cloudflare tunnel, encrypted end to end where someone else's server carries it.",
   "keywords": [
     "cloudflare-tunnel",
