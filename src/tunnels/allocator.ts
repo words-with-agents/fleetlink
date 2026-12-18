@@ -1,9 +1,12 @@
 // Portions derived from T3 Code (https://github.com/pingdotgg/t3code).
 // Copyright (c) 2026 T3 Tools Inc. MIT License; see NOTICE.
 //
-// The server side of managed tunnels: give each machine a named Cloudflare tunnel and a hostname
-// under a base domain, through Cloudflare's REST API (`fetch`, no SDK). Every step is checkpointed
-// in the store, so a call that stops halfway leaves an allocation the next call finishes.
+// Managed tunnels, allocated from an operator's own Cloudflare account: give each machine a named
+// tunnel and a hostname under a base domain, through Cloudflare's REST API (`fetch`, no SDK). Every
+// step is checkpointed in the store, so a call that stops halfway leaves an allocation the next
+// call finishes. This is a piece each operator runs with their own account and API token, not a
+// shared service. Without it, make the tunnel yourself and pass its hostname and connector token to
+// `managedTunnelRoute`.
 // Guide: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/get-started/create-remote-tunnel-api/
 import { type Clock, systemClock } from "../shared/clock.ts";
 import { randomHex } from "../shared/encoding.ts";

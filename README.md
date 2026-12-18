@@ -182,6 +182,18 @@ Tunnels require `endpoint.listen({ exposure: "public" })`. Envelope route probes
 | `quick-tunnel`   | Anywhere (`*.trycloudflare.com`, no account) | Cloudflare ends TLS, sees request lines (trace), handshake, session ID, sizes, timing (data, secrets, tokens sealed) |
 | `managed-tunnel` | Anywhere (your Cloudflare domain)            | Same                                                                                                                 |
 
+The allocator in `fleetlink/tunnels` is a piece you run yourself, with your own Cloudflare account and API token. It is not a shared service, and fleetlink never creates a tunnel for you. Without it, make the tunnel in your own account and give `managedTunnelRoute` its hostname and connector token. The tunnel's ingress must already point at the origin you publish:
+
+```ts
+import { managedTunnelRoute } from "fleetlink/tunnels";
+
+const route = managedTunnelRoute({
+  cloudflared,
+  hostname: "tunnel.example",
+  connectorToken: process.env.TUNNEL_TOKEN!,
+});
+```
+
 ## Status
 
 No external crypto review. Run e2e in a source checkout.
