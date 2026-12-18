@@ -44,3 +44,4 @@ Shared types live in `src/shared/` and every entry imports them from there; `src
 - A fallback needs a caller that produces that input.
 - Secrets (grant secrets, access tokens, tickets, private keys) never reach a log, a span attribute or an error message.
 - If a change contradicts a statement in a doc, fix that statement in the same commit. Docs describe the current state.
+- Follow [docs/STRUCTURE.md](docs/STRUCTURE.md) for the README sections, examples and length.
