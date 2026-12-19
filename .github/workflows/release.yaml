@@ -50,6 +50,7 @@ jobs:
       - uses: danielroe/uppt/pr@6c1a9b480b0f02a3f535dedaf1a113f590aa56f2 # v0.6.12
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          title: "chore(release): v{version}"
           prerelease: ${{ inputs.prerelease }}
 
   # Verify the exact tag once, including recovery dispatches.
