@@ -264,11 +264,15 @@ export function openConnection(
       else subscription.buffer.push(event);
     });
     subscription.stop = () => {
+      if (subscriptions.get(topic) !== subscription) return;
+      subscriptions.delete(topic);
+      subscription.buffer.length = 0;
       detach();
-      if (subscriptions.get(topic) === subscription) subscriptions.delete(topic);
     };
     subscriptions.set(topic, subscription);
 
+    // A snapshot that ignores its signal may never return to release the listener.
+    context.signal.addEventListener("abort", subscription.stop, { once: true });
     try {
       const frames: StreamFrame[] = [];
       let replay: ReadResult | undefined;
@@ -328,6 +332,8 @@ export function openConnection(
     } catch (error) {
       subscription.stop();
       throw error;
+    } finally {
+      context.signal.removeEventListener("abort", subscription.stop);
     }
   };
 
@@ -339,6 +345,7 @@ export function openConnection(
   ): Promise<Outcome> => {
     if (!session) throw new FleetlinkError("session_invalid");
     const current = await pairing.checkSession(session.sessionId);
+    signal.throwIfAborted();
     session = current;
     const context = { session: current, signal, deadline };
     switch (frame.method) {

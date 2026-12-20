@@ -674,6 +674,53 @@ describe("machine endpoint sockets", () => {
     );
   });
 
+  it("does not start a handler if the request expired during the session check", async () => {
+    const clock = fakeClock();
+    const check = Promise.withResolvers<void>();
+    let calls = 0;
+    const { client: open, pairing } = await start({ clock, handlers: { count: () => ++calls } });
+    const client = await open();
+    pairing.checkDelay = () => check.promise;
+    client.request("1", "count", undefined, 3_000);
+    client.send({ t: "ping", ts: 1 });
+    expect(await client.next()).toEqual({ t: "pong", ts: 1 });
+    clock.advance(2_000);
+    expect((await client.response("1")).error).toMatchObject({ code: "deadline_exceeded" });
+    check.resolve();
+    await tick();
+    expect(calls).toBe(0);
+  });
+
+  it("stops buffering events at the deadline even if the snapshot never returns", async () => {
+    const clock = fakeClock();
+    const log = createEventLog();
+    const started = Promise.withResolvers<void>();
+    let delivered = 0;
+    const { client: open } = await start({
+      clock,
+      log: {
+        ...log,
+        subscribe: (topic, listener) =>
+          log.subscribe(topic, (event) => {
+            delivered++;
+            listener(event);
+          }),
+      },
+      snapshot: () => {
+        started.resolve();
+        return new Promise(() => {});
+      },
+    });
+    const client = await open();
+    client.request("1", "subscribe", { topic: "t" }, 3_000);
+    await started.promise;
+    log.append("t", "before");
+    clock.advance(2_000);
+    expect((await client.response("1")).error).toMatchObject({ code: "deadline_exceeded" });
+    log.append("t", "after");
+    expect(delivered).toBe(1);
+  });
+
   it("ends a hanging request at the machine deadline, a second before the client's timeout", async () => {
     const clock = fakeClock();
     const recorder = memoryRecorder();
