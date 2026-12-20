@@ -1,5 +1,6 @@
 // The reconnecting device connection against the real machine endpoint on loopback, with Node's
 // global WebSocket, a fake pairing authority and a clock the tests advance by hand.
+import { getEventListeners } from "node:events";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { backoffDelay } from "../src/client/backoff.ts";
 import { sealedTransport } from "../src/client/transport.ts";
@@ -400,6 +401,44 @@ describe("connect", () => {
     const error = await opened.connection.request("busy").catch((reason: unknown) => reason);
     expect(isHostError(error, "host:session_busy")).toBe(true);
     expect((error as Error).message).toBe("The session is busy.");
+  });
+
+  it("never sends an already aborted request, even on an open socket", async () => {
+    const machine = await startMachine();
+    const opened = await open(machine);
+    await waitOpen(opened);
+    await expect(
+      opened.connection.request("echo", "cancelled", { signal: AbortSignal.abort() }),
+    ).rejects.toMatchObject({
+      code: "connection_closed",
+      traceId: expect.any(String),
+    });
+    expect(await opened.connection.request("echo", "next")).toBe("next");
+    expect(machine.calls.get("echo")).toBe(1);
+  });
+
+  it("cancels just one request while another is pending", async () => {
+    const machine = await startMachine();
+    const opened = await open(machine);
+    await waitOpen(opened);
+    const controller = new AbortController();
+    const first = opened.connection.request("slow");
+    const second = opened.connection.request("hang", null, { signal: controller.signal });
+    await until(() => machine.calls.has("slow") && machine.calls.has("hang"));
+    controller.abort();
+    await expect(second).rejects.toMatchObject({ code: "connection_closed" });
+    machine.release();
+    expect(await first).toBe("done");
+  });
+
+  it("leaves no abort listener when a closed connection rejects immediately", async () => {
+    const opened = await open(await startMachine());
+    opened.connection.close();
+    const { signal } = new AbortController();
+    await expect(opened.connection.request("echo", null, { signal })).rejects.toMatchObject({
+      code: "connection_closed",
+    });
+    expect(getEventListeners(signal, "abort")).toHaveLength(0);
   });
 
   it("times out a request on its own clock with the request's trace id", async () => {
