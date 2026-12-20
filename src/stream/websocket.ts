@@ -317,6 +317,10 @@ export async function acceptWebSocket(
         fragmentBytes += payload.byteLength;
       } else {
         if (fragments) return fail(PROTOCOL_CLOSE_CODES.protocolError, "bad_frame");
+        if (fin) {
+          onMessage(payload);
+          continue;
+        }
         fragments = [payload];
         fragmentBytes = payload.byteLength;
       }
