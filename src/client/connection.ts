@@ -59,6 +59,7 @@ export interface ConnectionDeps {
 }
 
 interface Outgoing {
+  id?: string;
   readonly method: string;
   readonly params: unknown;
   readonly timeoutMs: number;
@@ -213,6 +214,7 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
 
   const transmit = (session: Live, outgoing: Outgoing) => {
     const id = String(++session.nextId);
+    outgoing.id = id;
     session.pending.set(id, outgoing);
     session.transport.send({
       t: "req",
@@ -231,7 +233,8 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
     timeoutMs: number,
     parent: TraceContext | null,
     settle: (error: FleetlinkError | null, result?: unknown) => void,
-  ): Outgoing => {
+    signal?: AbortSignal,
+  ): void => {
     const requestSpan = span("client.request", parent, { method });
     const traceId = requestSpan.context.traceId;
     let done = false;
@@ -245,9 +248,9 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
         if (done) return;
         done = true;
         clock.clearTimeout(timer);
-        waiting.delete(outgoing);
-        if (live)
-          for (const [id, entry] of live.pending) if (entry === outgoing) live.pending.delete(id);
+        signal?.removeEventListener("abort", abort);
+        if (outgoing.id === undefined) waiting.delete(outgoing);
+        else live?.pending.delete(outgoing.id);
         const failure = error && withTrace(error, error.code, traceId);
         requestSpan.end(failure?.code ?? "ok");
         settle(failure, result);
@@ -260,6 +263,13 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
         ),
       timeoutMs,
     );
+    // A request already transmitted may still run on the machine. There is no cancel frame.
+    function abort() {
+      requestSpan.annotate({ aborted: true });
+      outgoing.settle(new FleetlinkError("connection_closed", "The request was aborted."));
+    }
+    if (signal?.aborted) return abort();
+    signal?.addEventListener("abort", abort, { once: true });
     if (status.state === "closed")
       outgoing.settle(new FleetlinkError("connection_closed", "The connection is closed."));
     else if (status.state === "blocked")
@@ -271,30 +281,21 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
       );
     else if (live) transmit(live, outgoing);
     else waiting.add(outgoing);
-    return outgoing;
   };
 
   const request = <T>(method: string, params?: unknown, requestOptions: RequestOptions = {}) =>
     new Promise<T>((resolve, reject) => {
-      const { signal } = requestOptions;
-      const outgoing = send(
+      send(
         method,
         params,
         requestOptions.timeoutMs ?? requestTimeoutMs,
         requestOptions.trace ?? null,
         (error, result) => {
-          signal?.removeEventListener("abort", abort);
           if (error) reject(error);
           else resolve(result as T);
         },
+        requestOptions.signal,
       );
-      // An aborted request may still run on the machine; the protocol has no cancel frame.
-      function abort() {
-        outgoing.span.annotate({ aborted: true });
-        outgoing.settle(new FleetlinkError("connection_closed", "The request was aborted."));
-      }
-      if (signal?.aborted) abort();
-      else signal?.addEventListener("abort", abort, { once: true });
     });
 
   // Subscriptions
@@ -429,7 +430,6 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
       case "res": {
         const outgoing = session.pending.get(frame.id);
         if (!outgoing) return;
-        session.pending.delete(frame.id);
         return frame.ok
           ? outgoing.settle(null, frame.result)
           : outgoing.settle(FleetlinkError.fromWire(frame.error));
