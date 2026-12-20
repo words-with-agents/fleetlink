@@ -48,7 +48,8 @@ interface Topic {
   events: LoggedEvent[];
   notifying: boolean;
   pending: LoggedEvent[] | undefined;
-  listeners: Set<(event: LoggedEvent) => void>;
+  /** Last sequence already appended when each listener joined. */
+  listeners: Map<(event: LoggedEvent) => void, number>;
 }
 
 export function createEventLog(options: EventLogOptions = {}): EventLog {
@@ -61,7 +62,7 @@ export function createEventLog(options: EventLogOptions = {}): EventLog {
   const topicOf = (name: string): Topic => {
     let topic = topics.get(name);
     if (!topic) {
-      topic = { head: 0, events: [], notifying: false, pending: undefined, listeners: new Set() };
+      topic = { head: 0, events: [], notifying: false, pending: undefined, listeners: new Map() };
       topics.set(name, topic);
     }
     return topic;
@@ -92,7 +93,9 @@ export function createEventLog(options: EventLogOptions = {}): EventLog {
         let next: LoggedEvent | undefined = event;
         let index = 0;
         while (next) {
-          for (const listener of topic.listeners) listener(next);
+          for (const [listener, after] of topic.listeners) {
+            if (next.seq > after) listener(next);
+          }
           next = topic.pending?.[index++];
         }
       } finally {
@@ -121,7 +124,7 @@ export function createEventLog(options: EventLogOptions = {}): EventLog {
     },
     subscribe(name, listener) {
       const topic = topicOf(name);
-      topic.listeners.add(listener);
+      if (!topic.listeners.has(listener)) topic.listeners.set(listener, topic.head);
       return () => topic.listeners.delete(listener);
     },
   };

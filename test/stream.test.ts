@@ -70,6 +70,19 @@ describe("createEventLog", () => {
     expect(seen).toEqual([1, 2]);
   });
 
+  it("only delivers appends made after a listener joins during notification", () => {
+    const log = createEventLog({ capacity: 1 });
+    const seen: number[] = [];
+    log.subscribe("t", (event) => {
+      if (event.seq !== 1) return;
+      log.append("t", "second");
+      log.subscribe("t", (next) => seen.push(next.seq));
+      log.append("t", "third");
+    });
+    log.append("t", "first");
+    expect(seen).toEqual([3]);
+  });
+
   it("has a random epoch and calls subscribers until they leave", () => {
     const log = createEventLog();
     expect(log.epoch).not.toBe(createEventLog().epoch);
