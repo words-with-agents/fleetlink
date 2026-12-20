@@ -44,7 +44,7 @@ export interface EventLog {
 
 interface Topic {
   head: number;
-  /** Ring of the last `capacity` events; `events[0]` has seq `head - events.length + 1`. */
+  /** Sequence numbers start at 1, so the first event occupies index 0. */
   events: LoggedEvent[];
   listeners: Set<(event: LoggedEvent) => void>;
 }
@@ -78,8 +78,7 @@ export function createEventLog(options: EventLogOptions = {}): EventLog {
         trace: appendOptions?.trace ? formatTraceparent(appendOptions.trace) : null,
       };
       topic.head = event.seq;
-      topic.events.push(event);
-      if (topic.events.length > capacity) topic.events.shift();
+      topic.events[(event.seq - 1) % capacity] = event;
       for (const listener of topic.listeners) listener(event);
       return event;
     },
@@ -92,7 +91,14 @@ export function createEventLog(options: EventLogOptions = {}): EventLog {
       // A cursor right before the oldest held event still has nothing missing.
       if (!Number.isSafeInteger(after) || after < oldest - 1 || after > head)
         return { kind: "gap", oldest, head };
-      return { kind: "events", events: topic ? topic.events.slice(after - oldest + 1) : [] };
+      if (!topic || after === head) return { kind: "events", events: [] };
+      const start = after % capacity;
+      const end = start + (head - after);
+      const events = topic.events.slice(start, end);
+      return {
+        kind: "events",
+        events: end > capacity ? events.concat(topic.events.slice(0, end - capacity)) : events,
+      };
     },
     subscribe(name, listener) {
       const topic = topicOf(name);

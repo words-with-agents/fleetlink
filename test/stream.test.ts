@@ -52,6 +52,9 @@ describe("createEventLog", () => {
     expect(log.read("t", 1)).toEqual({ kind: "gap", oldest: 3, head: 5 });
     const read = log.read("t", 2);
     expect(read.kind === "events" && read.events.map((event) => event.seq)).toEqual([3, 4, 5]);
+    const tail = log.read("t", 3);
+    expect(tail.kind === "events" && tail.events.map((event) => event.seq)).toEqual([4, 5]);
+    expect(log.read("t", 5)).toEqual({ kind: "events", events: [] });
     expect(log.read("t", 6)).toEqual({ kind: "gap", oldest: 3, head: 5 });
     expect(log.read("empty", 4)).toEqual({ kind: "gap", oldest: 1, head: 0 });
   });
@@ -429,6 +432,25 @@ describe("machine endpoint sockets", () => {
       seqs.push(frame.seq as number);
     }
     expect(seqs).toEqual(Array.from({ length: total - 30 }, (_, i) => 31 + i));
+  });
+
+  it("keeps the replay when a new event evicts it before delivery", async () => {
+    const log = createEventLog({ capacity: 1 });
+    log.append("t", "first");
+    const { client: open } = await start({
+      log,
+      trace: {
+        byTrace: () => [],
+        record(span) {
+          if (span.name === "machine.request") log.append("t", "second");
+        },
+      },
+    });
+    const client = await open();
+    client.request("1", "subscribe", { topic: "t", from: 0 });
+    expect((await client.response("1")).result).toMatchObject({ mode: "replay" });
+    expect(await client.next()).toMatchObject({ t: "event", seq: 1, data: "first" });
+    expect(await client.next()).toMatchObject({ t: "event", seq: 2, data: "second" });
   });
 
   it("follows a slow snapshot with exactly the events appended while it ran", async () => {

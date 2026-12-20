@@ -29,7 +29,7 @@ import type { ActiveSpan, Span, SpanRecorder } from "../shared/trace.ts";
 import { machineDeadlineMs } from "../shared/wire.ts";
 import { acceptChannel, type Channel } from "../envelope/index.ts";
 import type { AuthenticatedSession, PairingAuthority } from "../pairing/index.ts";
-import type { EventLog, LoggedEvent } from "./log.ts";
+import type { EventLog, LoggedEvent, ReadResult } from "./log.ts";
 import { formatTraceparent, parseTraceparent, startSpan } from "../trace/index.ts";
 import type { Action, Handlers, RequestContext, ScopesFor, SnapshotSource } from "./types.ts";
 
@@ -271,12 +271,14 @@ export function openConnection(
 
     try {
       const frames: StreamFrame[] = [];
+      let replay: ReadResult | undefined;
       let mode: SubscribeResult["mode"] = "snapshot";
       if (from !== undefined) {
         // A cursor from another log, or one that cannot say which, may skip or repeat events.
         const sameEpoch = from === 0 || params.epoch === log.epoch;
         const read = sameEpoch ? log.read(topic, from) : null;
         if (read?.kind === "events") {
+          replay = read;
           mode = "replay";
           subscription.lastSent = from;
         } else {
@@ -313,9 +315,9 @@ export function openConnection(
         result: { topic, mode, head: log.head(topic) } satisfies SubscribeResult,
         after() {
           for (const frame of frames) send(frame);
-          // The log fills what a snapshot taken at an older seq misses; the buffer covers every
-          // append since attaching, even if the log has moved past it.
-          const fill = log.read(topic, subscription.lastSent);
+          // A new append can evict the promised replay before the response goes out.
+          // Only a snapshot needs a fresh read to fill in events after its own seq.
+          const fill = replay ?? log.read(topic, subscription.lastSent);
           if (fill.kind === "events")
             for (const event of fill.events) deliver(topic, subscription, event);
           for (const event of subscription.buffer.splice(0)) deliver(topic, subscription, event);
