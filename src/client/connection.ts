@@ -467,6 +467,8 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
       outgoing.settle(
         new FleetlinkError("connection_closed", "The socket closed before the machine answered."),
       );
+    // settle removes requests from the live socket, which we already detached.
+    session.pending.clear();
     for (const subscription of subscriptions.values()) subscription.liveOn = null;
     return true;
   };
