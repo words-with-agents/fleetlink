@@ -59,6 +59,44 @@ describe("createEventLog", () => {
     expect(log.read("empty", 4)).toEqual({ kind: "gap", oldest: 1, head: 0 });
   });
 
+  it("delivers nested appends to every listener in sequence", () => {
+    const log = createEventLog({ capacity: 1 });
+    const seen: number[] = [];
+    log.subscribe("t", (event) => {
+      if (event.seq === 1) log.append("t", "second");
+    });
+    log.subscribe("t", (event) => seen.push(event.seq));
+    log.append("t", "first");
+    expect(seen).toEqual([1, 2]);
+  });
+
+  it("drains nested appends before propagating a listener error", () => {
+    const log = createEventLog({ capacity: 1 });
+    const seen: number[] = [];
+    log.subscribe("t", (event) => {
+      if (event.seq !== 1) return;
+      log.append("t", "second");
+      throw new Error("listener failed");
+    });
+    log.subscribe("t", (event) => seen.push(event.seq));
+    expect(() => log.append("t", "first")).toThrow("listener failed");
+    log.append("t", "third");
+    expect(seen).toEqual([1, 2, 3]);
+  });
+
+  it("only delivers appends made after a listener joins during notification", () => {
+    const log = createEventLog({ capacity: 1 });
+    const seen: number[] = [];
+    log.subscribe("t", (event) => {
+      if (event.seq !== 1) return;
+      log.append("t", "second");
+      log.subscribe("t", (next) => seen.push(next.seq));
+      log.append("t", "third");
+    });
+    log.append("t", "first");
+    expect(seen).toEqual([3]);
+  });
+
   it("has a random epoch and calls subscribers until they leave", () => {
     const log = createEventLog();
     expect(log.epoch).not.toBe(createEventLog().epoch);
@@ -434,24 +472,31 @@ describe("machine endpoint sockets", () => {
     expect(seqs).toEqual(Array.from({ length: total - 30 }, (_, i) => 31 + i));
   });
 
-  it("keeps the replay when a new event evicts it before delivery", async () => {
-    const log = createEventLog({ capacity: 1 });
-    log.append("t", "first");
-    const { client: open } = await start({
-      log,
-      trace: {
-        byTrace: () => [],
-        record(span) {
-          if (span.name === "machine.request") log.append("t", "second");
+  it.each([1, 3])(
+    "keeps the replay in order when listeners append before delivery (capacity %i)",
+    async (capacity) => {
+      const log = createEventLog({ capacity });
+      log.subscribe("t", (event) => {
+        if (event.seq === 2) log.append("t", "third");
+      });
+      log.append("t", "first");
+      const { client: open } = await start({
+        log,
+        trace: {
+          byTrace: () => [],
+          record(span) {
+            if (span.name === "machine.request") log.append("t", "second");
+          },
         },
-      },
-    });
-    const client = await open();
-    client.request("1", "subscribe", { topic: "t", from: 0 });
-    expect((await client.response("1")).result).toMatchObject({ mode: "replay" });
-    expect(await client.next()).toMatchObject({ t: "event", seq: 1, data: "first" });
-    expect(await client.next()).toMatchObject({ t: "event", seq: 2, data: "second" });
-  });
+      });
+      const client = await open();
+      client.request("1", "subscribe", { topic: "t", from: 0 });
+      expect((await client.response("1")).result).toMatchObject({ mode: "replay" });
+      expect(await client.next()).toMatchObject({ t: "event", seq: 1, data: "first" });
+      expect(await client.next()).toMatchObject({ t: "event", seq: 2, data: "second" });
+      expect(await client.next()).toMatchObject({ t: "event", seq: 3, data: "third" });
+    },
+  );
 
   it("follows a slow snapshot with exactly the events appended while it ran", async () => {
     const log = createEventLog();

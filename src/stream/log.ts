@@ -46,7 +46,10 @@ interface Topic {
   head: number;
   /** Sequence numbers start at 1, so the first event occupies index 0. */
   events: LoggedEvent[];
-  listeners: Set<(event: LoggedEvent) => void>;
+  notifying: boolean;
+  pending: LoggedEvent[] | undefined;
+  /** Last sequence already appended when each listener joined. */
+  listeners: Map<(event: LoggedEvent) => void, number>;
 }
 
 export function createEventLog(options: EventLogOptions = {}): EventLog {
@@ -59,7 +62,7 @@ export function createEventLog(options: EventLogOptions = {}): EventLog {
   const topicOf = (name: string): Topic => {
     let topic = topics.get(name);
     if (!topic) {
-      topic = { head: 0, events: [], listeners: new Set() };
+      topic = { head: 0, events: [], notifying: false, pending: undefined, listeners: new Map() };
       topics.set(name, topic);
     }
     return topic;
@@ -79,7 +82,36 @@ export function createEventLog(options: EventLogOptions = {}): EventLog {
       };
       topic.head = event.seq;
       topic.events[(event.seq - 1) % capacity] = event;
-      for (const listener of topic.listeners) listener(event);
+      if (!topic.listeners.size) return event;
+      // A listener can append again before the others have seen this event.
+      if (topic.notifying) {
+        (topic.pending ??= []).push(event);
+        return event;
+      }
+      topic.notifying = true;
+      try {
+        let next: LoggedEvent | undefined = event;
+        let index = 0;
+        let failed = false;
+        let firstError: unknown;
+        while (next) {
+          for (const [listener, after] of topic.listeners) {
+            if (next.seq <= after) continue;
+            try {
+              listener(next);
+            } catch (error) {
+              // Finish delivery before propagating a failure so queued events aren't lost.
+              if (!failed) firstError = error;
+              failed = true;
+            }
+          }
+          next = topic.pending?.[index++];
+        }
+        if (failed) throw firstError;
+      } finally {
+        topic.notifying = false;
+        topic.pending = undefined;
+      }
       return event;
     },
     head: (name) => topics.get(name)?.head ?? 0,
@@ -102,7 +134,7 @@ export function createEventLog(options: EventLogOptions = {}): EventLog {
     },
     subscribe(name, listener) {
       const topic = topicOf(name);
-      topic.listeners.add(listener);
+      if (!topic.listeners.has(listener)) topic.listeners.set(listener, topic.head);
       return () => topic.listeners.delete(listener);
     },
   };
