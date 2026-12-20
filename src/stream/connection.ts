@@ -318,6 +318,7 @@ export function openConnection(
       return {
         result: { topic, mode, head: log.head(topic) } satisfies SubscribeResult,
         after() {
+          if (subscriptions.get(topic) !== subscription) return;
           for (const frame of frames) send(frame);
           // A new append can evict the promised replay before the response goes out.
           // Only a snapshot needs a fresh read to fill in events after its own seq.

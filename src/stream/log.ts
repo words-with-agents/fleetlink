@@ -49,7 +49,7 @@ interface Topic {
   notifying: boolean;
   pending: LoggedEvent[] | undefined;
   /** Last sequence already appended when each listener joined. */
-  listeners: Map<(event: LoggedEvent) => void, number>;
+  listeners: Map<(event: LoggedEvent) => void, { after: number }>;
 }
 
 export function createEventLog(options: EventLogOptions = {}): EventLog {
@@ -95,7 +95,7 @@ export function createEventLog(options: EventLogOptions = {}): EventLog {
         let failed = false;
         let firstError: unknown;
         while (next) {
-          for (const [listener, after] of topic.listeners) {
+          for (const [listener, { after }] of topic.listeners) {
             if (next.seq <= after) continue;
             try {
               listener(next);
@@ -134,8 +134,13 @@ export function createEventLog(options: EventLogOptions = {}): EventLog {
     },
     subscribe(name, listener) {
       const topic = topicOf(name);
-      if (!topic.listeners.has(listener)) topic.listeners.set(listener, topic.head);
-      return () => topic.listeners.delete(listener);
+      const joined = topic.listeners.get(listener) ?? { after: topic.head };
+      topic.listeners.set(listener, joined);
+      return () => {
+        if (topic.listeners.get(listener) !== joined) return;
+        topic.listeners.delete(listener);
+        if (topic.head === 0 && topic.listeners.size === 0) topics.delete(name);
+      };
     },
   };
 }

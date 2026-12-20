@@ -97,6 +97,22 @@ describe("createEventLog", () => {
     expect(seen).toEqual([3]);
   });
 
+  it("keeps a new listener and its replay when a previous unsubscribe runs again", () => {
+    const log = createEventLog();
+    const seen: number[] = [];
+    const listen = (event: { seq: number }) => seen.push(event.seq);
+    const other = log.subscribe("t", () => {});
+    const leave = log.subscribe("t", listen);
+    leave();
+    const stop = log.subscribe("t", listen);
+    other();
+    leave();
+    log.append("t", "first");
+    stop();
+    expect(seen).toEqual([1]);
+    expect(log.read("t", 0)).toMatchObject({ kind: "events", events: [{ seq: 1 }] });
+  });
+
   it("has a random epoch and calls subscribers until they leave", () => {
     const log = createEventLog();
     expect(log.epoch).not.toBe(createEventLog().epoch);
@@ -603,6 +619,37 @@ describe("machine endpoint sockets", () => {
     expect(await client.next()).toMatchObject({ t: "gap", from: 2, oldest: 1, head: 3 });
     expect(await client.next()).toMatchObject({ t: "snapshot", seq: 3 });
   });
+
+  it.each(["unsubscribe", "subscribe"])(
+    "discards a slow snapshot after a later %s",
+    async (method) => {
+      const started = Promise.withResolvers<void>();
+      const finish = Promise.withResolvers<void>();
+      const { client: open, log } = await start({
+        snapshot: async () => {
+          started.resolve();
+          await finish.promise;
+          return { data: "stale" };
+        },
+      });
+      const client = await open();
+      client.request("1", "subscribe", { topic: "t" });
+      await started.promise;
+      client.request(
+        "2",
+        method,
+        method === "subscribe" ? { topic: "t", from: 0 } : { topic: "t" },
+      );
+      expect((await client.response("2")).ok).toBe(true);
+      finish.resolve();
+      await client.response("1");
+      log.append("t", "current");
+      client.send({ t: "ping", ts: 5 });
+      if (method === "subscribe")
+        expect(await client.next()).toMatchObject({ t: "event", data: "current" });
+      expect(await client.next()).toEqual({ t: "pong", ts: 5 });
+    },
+  );
 
   it("stops sending a topic after unsubscribe", async () => {
     const { client: open, log } = await start();
