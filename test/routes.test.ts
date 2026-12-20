@@ -290,6 +290,20 @@ describe("resolveRoute", () => {
     expect(Date.now() - started).toBeLessThan(200);
   });
 
+  it("stops a pending probe after choosing a route without aborting the caller", async () => {
+    const controller = new AbortController();
+    const fetch = vi.fn(fakeFetch({ a: "ok", b: "hang" }));
+    const result = await resolveRoute([endpoint("a", "a"), endpoint("b", "b")], {
+      routes,
+      fetch,
+      signal: controller.signal,
+    });
+    expect(result.endpoint.route).toBe("a");
+    expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
+    expect(fetch.mock.calls[1]?.[1]?.signal?.aborted).toBe(true);
+    expect(controller.signal.aborted).toBe(false);
+  });
+
   it("rejects with no_route and each probe's code", async () => {
     const error = await resolveRoute([endpoint("a", "a"), endpoint("b", "b"), endpoint("c", "c")], {
       routes,

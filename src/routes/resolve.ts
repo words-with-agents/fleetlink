@@ -40,6 +40,7 @@ export async function resolveRoute(
     .toSorted((a, b) => rank(a.endpoint) - rank(b.endpoint) || a.position - b.position)
     .map(({ endpoint }) => endpoint);
   const parent = options.parentTrace ?? newTrace();
+  const pending = new Set<AbortController>();
 
   const probes = ordered.map(async (endpoint) => {
     const route = options.routes.find((candidate) => candidate.id === endpoint.route);
@@ -60,13 +61,17 @@ export async function resolveRoute(
       name: "route.probe",
       attributes: { route: endpoint.route, url: endpoint.httpUrl },
     });
+    const controller = new AbortController();
+    pending.add(controller);
+    const { signal } = controller;
     const result = await route.probe(endpoint, {
-      signal: options.signal,
+      signal: options.signal ? AbortSignal.any([options.signal, signal]) : signal,
       machineThumbprint: options.machineThumbprint,
       timeoutMs: options.timeoutMs,
       fetch: options.fetch,
       trace: span.context,
     });
+    pending.delete(controller);
     span.end(result.ok ? "ok" : result.code);
     return { route, endpoint, result };
   });
@@ -75,6 +80,8 @@ export async function resolveRoute(
   for (const probe of probes) {
     const { route, endpoint, result } = await probe;
     if (route && result.ok) {
+      // A slower route can still be waiting for a network prompt or its timeout.
+      for (const controller of pending) controller.abort();
       return { route, endpoint, latencyMs: result.latencyMs };
     }
     if (!result.ok) failures.push(`${endpoint.route}: ${result.code}`);
