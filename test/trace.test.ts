@@ -317,9 +317,12 @@ describe("createSpanRecorder", () => {
   it("holds at most capacity spans after a long run, and the newest are kept", () => {
     const recorder = createSpanRecorder({ capacity: 50 });
     for (let n = 0; n < 5_000; n++) recorder.record(span(`t${n % 7}`, n));
-    const held = Array.from({ length: 7 }, (_, i) => recorder.byTrace(`t${i}`)).flat();
-    expect(held).toHaveLength(50);
-    expect(Math.min(...held.map((s) => s.startMs))).toBe(4_950);
+    const newest = Array.from({ length: 50 }, (_, i) => 4_950 + i);
+    for (let i = 0; i < 7; i++) {
+      expect(recorder.byTrace(`t${i}`).map((s) => s.startMs)).toEqual(
+        newest.filter((n) => n % 7 === i),
+      );
+    }
   });
 
   it("holds nothing at capacity 0 but still calls the sink", () => {

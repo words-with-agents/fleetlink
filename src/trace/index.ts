@@ -144,19 +144,21 @@ export interface SpanRecorderOptions {
 export function createSpanRecorder(options: SpanRecorderOptions = {}): SpanRecorder {
   const capacity = Math.max(0, Math.floor(options.capacity ?? 2000));
   const byTraceId = new Map<string, Span[]>();
-  const order: Span[] = [];
+  const order: string[] = [];
   let head = 0;
 
-  function evictOldest(): void {
-    const oldest = order[head++]!;
-    const held = byTraceId.get(oldest.traceId)!;
-    // Both lists are in end order, so the oldest span overall is the first of its trace.
-    held.shift();
-    if (held.length === 0) byTraceId.delete(oldest.traceId);
-    if (head > 1024 && head * 2 > order.length) {
-      order.splice(0, head);
-      head = 0;
+  function remember(traceId: string): void {
+    if (order.length < capacity) {
+      order.push(traceId);
+      return;
     }
+    const oldest = order[head]!;
+    order[head] = traceId;
+    head = (head + 1) % capacity;
+    // Both lists are in end order, so the oldest span overall is the first of its trace.
+    const held = byTraceId.get(oldest)!;
+    held.shift();
+    if (held.length === 0) byTraceId.delete(oldest);
   }
 
   return {
@@ -165,8 +167,7 @@ export function createSpanRecorder(options: SpanRecorderOptions = {}): SpanRecor
         const held = byTraceId.get(span.traceId);
         if (held) held.push(span);
         else byTraceId.set(span.traceId, [span]);
-        order.push(span);
-        while (order.length - head > capacity) evictOldest();
+        remember(span.traceId);
       }
       try {
         const result: unknown = options.sink?.(span);
