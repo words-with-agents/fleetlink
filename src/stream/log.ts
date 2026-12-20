@@ -92,12 +92,22 @@ export function createEventLog(options: EventLogOptions = {}): EventLog {
       try {
         let next: LoggedEvent | undefined = event;
         let index = 0;
+        let failed = false;
+        let firstError: unknown;
         while (next) {
           for (const [listener, after] of topic.listeners) {
-            if (next.seq > after) listener(next);
+            if (next.seq <= after) continue;
+            try {
+              listener(next);
+            } catch (error) {
+              // Finish delivery before propagating a failure so queued events aren't lost.
+              if (!failed) firstError = error;
+              failed = true;
+            }
           }
           next = topic.pending?.[index++];
         }
+        if (failed) throw firstError;
       } finally {
         topic.notifying = false;
         topic.pending = undefined;

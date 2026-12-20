@@ -70,6 +70,20 @@ describe("createEventLog", () => {
     expect(seen).toEqual([1, 2]);
   });
 
+  it("drains nested appends before propagating a listener error", () => {
+    const log = createEventLog({ capacity: 1 });
+    const seen: number[] = [];
+    log.subscribe("t", (event) => {
+      if (event.seq !== 1) return;
+      log.append("t", "second");
+      throw new Error("listener failed");
+    });
+    log.subscribe("t", (event) => seen.push(event.seq));
+    expect(() => log.append("t", "first")).toThrow("listener failed");
+    log.append("t", "third");
+    expect(seen).toEqual([1, 2, 3]);
+  });
+
   it("only delivers appends made after a listener joins during notification", () => {
     const log = createEventLog({ capacity: 1 });
     const seen: number[] = [];
