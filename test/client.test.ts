@@ -1,6 +1,7 @@
 // The reconnecting device connection against the real machine endpoint on loopback, with Node's
 // global WebSocket, a fake pairing authority and a clock the tests advance by hand.
 import { getEventListeners } from "node:events";
+import { queryObjects } from "node:v8";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { backoffDelay } from "../src/client/backoff.ts";
 import { sealedTransport } from "../src/client/transport.ts";
@@ -41,6 +42,7 @@ import {
   fakeClock,
   fakePairing,
   memoryRecorder,
+  tick,
   throwingRecorder,
   type FakeClock,
   type FakePairing,
@@ -453,6 +455,22 @@ describe("connect", () => {
     expect(error.code).toBe("timeout");
     const span = recorder.spans.find((candidate) => candidate.name === "client.request")!;
     expect(span).toMatchObject({ code: "timeout", traceId: error.traceId });
+  });
+
+  it("releases rejected request data even while the socket is still closing", async () => {
+    class Payload {
+      data = "in flight";
+    }
+    const opened = await open(await startMachine());
+    await waitOpen(opened);
+    const pending = opened.connection
+      .request("hang", new Payload())
+      .catch((error: FleetlinkError) => error.code);
+    opened.connection.close();
+    expect(await pending).toBe("connection_closed");
+    // The recorded socket still holds its message listener.
+    await tick();
+    expect(queryObjects(Payload, { format: "count" })).toBe(0);
   });
 
   it("rejects a request in flight when the socket drops and does not resend it", async () => {
