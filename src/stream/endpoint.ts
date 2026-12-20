@@ -168,6 +168,7 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
         owned?.delete(closed);
       },
     );
+    if (!connection) return;
     connections.add(connection);
     owned?.add(connection);
     if (exposure === "public") pendingPublic.set(connection, client);
