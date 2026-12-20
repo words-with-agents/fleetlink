@@ -46,6 +46,8 @@ interface Topic {
   head: number;
   /** Sequence numbers start at 1, so the first event occupies index 0. */
   events: LoggedEvent[];
+  notifying: boolean;
+  pending: LoggedEvent[] | undefined;
   listeners: Set<(event: LoggedEvent) => void>;
 }
 
@@ -59,7 +61,7 @@ export function createEventLog(options: EventLogOptions = {}): EventLog {
   const topicOf = (name: string): Topic => {
     let topic = topics.get(name);
     if (!topic) {
-      topic = { head: 0, events: [], listeners: new Set() };
+      topic = { head: 0, events: [], notifying: false, pending: undefined, listeners: new Set() };
       topics.set(name, topic);
     }
     return topic;
@@ -79,7 +81,24 @@ export function createEventLog(options: EventLogOptions = {}): EventLog {
       };
       topic.head = event.seq;
       topic.events[(event.seq - 1) % capacity] = event;
-      for (const listener of topic.listeners) listener(event);
+      if (!topic.listeners.size) return event;
+      // A listener can append again before the others have seen this event.
+      if (topic.notifying) {
+        (topic.pending ??= []).push(event);
+        return event;
+      }
+      topic.notifying = true;
+      try {
+        let next: LoggedEvent | undefined = event;
+        let index = 0;
+        while (next) {
+          for (const listener of topic.listeners) listener(next);
+          next = topic.pending?.[index++];
+        }
+      } finally {
+        topic.notifying = false;
+        topic.pending = undefined;
+      }
       return event;
     },
     head: (name) => topics.get(name)?.head ?? 0,
