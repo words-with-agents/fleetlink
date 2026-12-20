@@ -620,6 +620,63 @@ describe("connect", () => {
     expect(second).toHaveLength(1);
   });
 
+  it("subscribes just once when an open listener adds a topic", async () => {
+    const machine = await startMachine();
+    const { connection } = await open(machine);
+    const messages: StreamMessage[] = [];
+    connection.onState(({ state }) => {
+      if (state === "open") connection.subscribe("t", (message) => messages.push(message));
+    });
+    await until(() => messages.length > 0, "snapshot");
+    await connection.request("echo", "flush");
+    expect(messages.map((message) => message.kind)).toEqual(["snapshot"]);
+  });
+
+  it("stays closed when a trace listener closes while a drop rejects a request", async () => {
+    const machine = await startMachine();
+    const trace = memoryRecorder();
+    const opened = await open(machine, { trace });
+    await waitOpen(opened);
+    const { connection, clock } = opened;
+    trace.record = (span) => {
+      if (span.name === "client.request") connection.close();
+    };
+    const pending = connection.request("hang");
+    await until(() => machine.calls.has("hang"));
+    await stopListener(machine);
+    await expect(pending).rejects.toMatchObject({ code: "connection_closed" });
+    expect(connection.state).toBe("closed");
+    expect(clock.pending()).toBe(0);
+  });
+
+  it("stays closed when a listener closes on the endpoints in hello", async () => {
+    const machine = await startMachine();
+    machine.endpoint.setEndpoints([endpointFor(machine.listeners[0]!, "renamed")]);
+    const { connection, clock, sockets, states } = await open(machine);
+    connection.onEndpoints(() => connection.close());
+    await until(() => states.at(-1)?.state === "closed", "close from hello");
+    expect(connection.state).toBe("closed");
+    expect(clock.pending()).toBe(0);
+    await until(() => sockets.sockets[0]!.socket.readyState === WebSocket.CLOSED, "socket close");
+  });
+
+  it.each(["backoff", "connecting"])(
+    "stops a retry when a listener closes on %s",
+    async (state) => {
+      const machine = await startMachine();
+      const opened = await open(machine);
+      await waitOpen(opened);
+      const { connection, clock } = opened;
+      connection.onState((status) => {
+        if (status.state === state) connection.close();
+      });
+      await stopListener(machine);
+      if (state === "connecting") await retryNow(opened);
+      await until(() => connection.state === "closed", "close from retry");
+      expect(clock.pending()).toBe(0);
+    },
+  );
+
   it("leaves no timer, socket or listener behind after close()", async () => {
     const machine = await startMachine();
     const opened = await open(machine);

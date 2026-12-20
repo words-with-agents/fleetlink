@@ -479,6 +479,7 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
     how: { closeCode?: number; immediate?: boolean } = {},
   ) => {
     if (!release(session, how.closeCode ?? CLOSE_CODES.normal, error.code)) return;
+    if (status.state === "closed") return;
     if (clock.now() - session.openedAt >= BACKOFF_RESET_AFTER_MS) failures = 0;
     retry(error, how.immediate ?? false);
   };
@@ -499,11 +500,12 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
     }
     const delay = backoffDelay(failures, options.backoff, random);
     failures += 1;
-    setStatus({ state: "backoff", attempt, retryAt: clock.now() + delay, error });
     retryTimer = clock.setTimeout(() => {
       retryTimer = undefined;
       void run();
     }, delay);
+    // A listener can close the connection or wake it immediately.
+    setStatus({ state: "backoff", attempt, retryAt: clock.now() + delay, error });
   };
 
   const goLive = (
@@ -530,8 +532,10 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
     live = session;
     transport.onFrame((frame) => receive(session, frame));
     session.heartbeat = clock.setTimeout(() => heartbeat(session), session.heartbeatMs);
+    // Topics added by open listeners already subscribe on the live socket.
+    const resuming = [...subscriptions.values()];
     setStatus({ state: "open", route: endpoint, attempt: 0, retryAt: null, error: null });
-    for (const subscription of subscriptions.values()) subscribeOn(session, subscription);
+    for (const subscription of resuming) subscribeOn(session, subscription);
     for (const outgoing of waiting) {
       waiting.delete(outgoing);
       transmit(session, outgoing);
@@ -594,6 +598,7 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
     const abort = new AbortController();
     attemptAbort = abort;
     setStatus({ state: "connecting", retryAt: null });
+    if (abort.signal.aborted) return;
     const connectSpan = span("client.connect", null, { attempt: status.attempt + 1 });
     let socket: WebSocketLike | null = null;
     const aborted = new Promise<never>((_, reject) =>
@@ -672,6 +677,7 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
       clock.clearTimeout(attemptTimer);
       connectSpan.end("ok");
       if (hello.endpoints) learn(hello.endpoints);
+      abort.signal.throwIfAborted();
       const session = goLive(opened, transport, endpoint, hello);
       onClose = (code, reason) => drop(session, closeError(code, transport.closedFor ?? reason));
     } catch (error) {
