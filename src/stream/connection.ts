@@ -125,7 +125,7 @@ export function openConnection(
   admission: Admission,
   connectSpan: ActiveSpan,
   onClose: (connection: Connection) => void,
-): Connection {
+): Connection | null {
   const { clock, log, pairing } = deps;
   let session: AuthenticatedSession | null = null;
   let channel: Channel | null = null;
@@ -469,10 +469,11 @@ export function openConnection(
     if (now - lastHeard > 2 * deps.heartbeatMs)
       return connection.close(CLOSE_CODES.goingAway, "timeout");
     send({ t: "ping", ts: now });
-    heartbeat = clock.setTimeout(tick, deps.heartbeatMs);
+    if (!closed) heartbeat = clock.setTimeout(tick, deps.heartbeatMs);
   };
 
   const admit = (admitted: AuthenticatedSession) => {
+    if (closed) return;
     session = admitted;
     clock.clearTimeout(handshakeTimer);
     connectSpan.annotate({ session: admitted.sessionId });
@@ -488,7 +489,7 @@ export function openConnection(
       ...(endpoints.length > 0 ? { endpoints } : {}),
       trace: formatTraceparent(connectSpan.context),
     });
-    heartbeat = clock.setTimeout(tick, deps.heartbeatMs);
+    if (!closed) heartbeat = clock.setTimeout(tick, deps.heartbeatMs);
     watchExpiry();
   };
 
@@ -518,6 +519,7 @@ export function openConnection(
         fresh: async (input) => deps.freshNonce(input),
         now: clock.now(),
       });
+      if (closed) return;
       if (!verified) throw new FleetlinkError("session_invalid");
       socket.send(encodeFrame(accepted.accept));
       channel = accepted.channel;
@@ -554,7 +556,7 @@ export function openConnection(
     } else {
       streamFrame = frame;
     }
-    if (!session) return;
+    if (closed || !session) return;
     switch (streamFrame.t) {
       case "ping":
         return send({ t: "pong", ts: streamFrame.ts });
@@ -587,6 +589,8 @@ export function openConnection(
       if (!session) refuse(CLOSE_CODES.handshakeTimeout, null, "envelope_handshake_failed");
     }, deps.handshakeTimeoutMs);
   }
+  // A missing ticket can close the socket before the endpoint registers it.
+  if (closed) return null;
   socket.addEventListener("message", (event) => {
     inbox = inbox.then(() => receive(event.data));
   });

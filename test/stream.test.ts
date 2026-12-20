@@ -418,6 +418,58 @@ describe("machine endpoint sockets", () => {
     expect(await unknown.closed).toEqual({ code: 4401, reason: "ticket_invalid" });
   });
 
+  it("forgets a socket refused before acceptSocket returns", async () => {
+    const { endpoint, url } = await start();
+    let closed = false;
+    let checksAfterClose = 0;
+    endpoint.acceptSocket(
+      {
+        get readyState() {
+          if (closed) checksAfterClose++;
+          return closed ? 3 : 1;
+        },
+        send() {},
+        close() {
+          closed = true;
+        },
+        addEventListener() {},
+      },
+      new Request(`${url}/fleetlink/ws`),
+    );
+    expect(closed).toBe(true);
+    await endpoint.close();
+    expect(checksAfterClose).toBe(0);
+  });
+
+  it("does not start a heartbeat when admission finishes after shutdown", async () => {
+    const clock = fakeClock();
+    const delays: number[] = [];
+    const { pairing, endpoint, wsUrl } = await start({
+      clock: {
+        ...clock,
+        setTimeout(callback, ms) {
+          delays.push(ms);
+          return clock.setTimeout(callback, ms);
+        },
+      },
+    });
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const consume = pairing.consumeTicket.bind(pairing);
+    pairing.consumeTicket = async (ticket) => {
+      started.resolve();
+      await finish.promise;
+      return consume(ticket);
+    };
+    const client = new TestClient(wsUrl(pairing.ticketFor("s1")));
+    await started.promise;
+    await endpoint.close();
+    await client.closed;
+    finish.resolve();
+    await tick();
+    expect(delays).toEqual([]);
+  });
+
   it("sends a snapshot, then live events", async () => {
     const { client: open, log } = await start();
     log.append("t", "one");
