@@ -8,6 +8,8 @@ import type { WebSocketLike } from "../shared/socket.ts";
 const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const OPCODE = { continuation: 0, text: 1, binary: 2, close: 8, ping: 9, pong: 10 } as const;
 const KNOWN_OPCODES: ReadonlySet<number> = new Set(Object.values(OPCODE));
+const textEncoder = new TextEncoder();
+const EMPTY_TEXT_FRAME = new Uint8Array([0x80 | OPCODE.text, 0]);
 /** RFC 6455 §7.4.1 codes the codec closes with on its own. */
 export const PROTOCOL_CLOSE_CODES = {
   protocolError: 1002,
@@ -125,48 +127,114 @@ export async function acceptWebSocket(
   // so a frame sent in many small chunks costs time linear in its size.
   let chunks: Uint8Array[] = head.byteLength > 0 ? [Uint8Array.from(head)] : [];
   let firstChunk = 0;
+  let firstOffset = 0;
   let available = head.byteLength;
+  const headerScratch = new Uint8Array(14);
   const maxFragments = options.maxFragments ?? DEFAULT_MAX_FRAGMENTS;
   let fragments: Uint8Array[] | null = null;
   let fragmentBytes = 0;
   let closeTimer: ReturnType<typeof setTimeout> | undefined;
   let closeEvent: { code: number; reason: string } | null = null;
 
-  /** The first `n` received bytes, `n <= available`, without consuming them. */
-  const peek = (n: number): Uint8Array => {
-    const first = chunks[firstChunk];
-    if (first && first.byteLength >= n) return first.subarray(0, n);
-    const out = new Uint8Array(n);
-    let at = 0;
-    for (let i = firstChunk; at < n; i++) {
-      const part = (chunks[i] ?? new Uint8Array(0)).subarray(0, n - at);
-      out.set(part, at);
-      at += part.byteLength;
-    }
-    return out;
-  };
-  /** Consumes the first `n` received bytes, `n <= available`, into a new array. */
-  const take = (n: number): Uint8Array => {
-    const out = new Uint8Array(n);
-    let at = 0;
-    while (at < n) {
-      const chunk = chunks[firstChunk] ?? new Uint8Array(0);
-      const part = chunk.subarray(0, n - at);
-      out.set(part, at);
-      at += part.byteLength;
-      if (part.byteLength === chunk.byteLength) chunks[firstChunk++] = new Uint8Array(0);
-      else chunks[firstChunk] = chunk.subarray(part.byteLength);
-    }
-    available -= n;
+  const compact = () => {
     if (firstChunk > 64 && firstChunk * 2 > chunks.length) {
       chunks = chunks.slice(firstChunk);
       firstChunk = 0;
     }
+  };
+  /** Advances the read cursor by `n` bytes (`n <= available`). */
+  const skip = (n: number): void => {
+    let remaining = n;
+    while (remaining > 0) {
+      const chunk = chunks[firstChunk]!;
+      const left = chunk.byteLength - firstOffset;
+      if (remaining < left) {
+        firstOffset += remaining;
+        remaining = 0;
+      } else {
+        remaining -= left;
+        chunks[firstChunk++] = new Uint8Array(0);
+        firstOffset = 0;
+      }
+    }
+    available -= n;
+    compact();
+  };
+  /** Fills `headerScratch` with `n` bytes (`n <= 14 <= available`) when a header spans chunks. */
+  const fillHeader = (n: number): Uint8Array => {
+    let at = 0;
+    let idx = firstChunk;
+    let off = firstOffset;
+    while (at < n) {
+      const chunk = chunks[idx++]!;
+      const takeLen = Math.min(chunk.byteLength - off, n - at);
+      headerScratch.set(chunk.subarray(off, off + takeLen), at);
+      at += takeLen;
+      off = 0;
+    }
+    return headerScratch;
+  };
+  /** Consumes `length` payload bytes while unmasking them in a single pass. */
+  const takeUnmasked = (
+    length: number,
+    m0: number,
+    m1: number,
+    m2: number,
+    m3: number,
+  ): Uint8Array => {
+    if (length === 0) return new Uint8Array(0);
+    const out = new Uint8Array(length);
+    const first = chunks[firstChunk]!;
+    const firstLeft = first.byteLength - firstOffset;
+    if (firstLeft >= length) {
+      const base = firstOffset;
+      const end4 = length & ~3;
+      let i = 0;
+      for (; i < end4; i += 4) {
+        out[i] = first[base + i]! ^ m0;
+        out[i + 1] = first[base + i + 1]! ^ m1;
+        out[i + 2] = first[base + i + 2]! ^ m2;
+        out[i + 3] = first[base + i + 3]! ^ m3;
+      }
+      if (i < length) out[i] = first[base + i]! ^ m0;
+      if (i + 1 < length) out[i + 1] = first[base + i + 1]! ^ m1;
+      if (i + 2 < length) out[i + 2] = first[base + i + 2]! ^ m2;
+      if (firstLeft === length) {
+        chunks[firstChunk++] = new Uint8Array(0);
+        firstOffset = 0;
+      } else {
+        firstOffset = base + length;
+      }
+      available -= length;
+      compact();
+      return out;
+    }
+    const mask = [m0, m1, m2, m3] as const;
+    let at = 0;
+    while (at < length) {
+      const chunk = chunks[firstChunk]!;
+      const left = chunk.byteLength - firstOffset;
+      const takeLen = Math.min(left, length - at);
+      const base = firstOffset;
+      for (let i = 0; i < takeLen; i++) {
+        out[at + i] = chunk[base + i]! ^ mask[(at + i) & 3]!;
+      }
+      at += takeLen;
+      if (takeLen === left) {
+        chunks[firstChunk++] = new Uint8Array(0);
+        firstOffset = 0;
+      } else {
+        firstOffset = base + takeLen;
+      }
+    }
+    available -= length;
+    compact();
     return out;
   };
   const discard = () => {
     chunks = [];
     firstChunk = 0;
+    firstOffset = 0;
     available = 0;
   };
 
@@ -178,19 +246,65 @@ export async function acceptWebSocket(
       return;
     }
     const length = payload.byteLength;
-    const header = new Uint8Array(length < 126 ? 2 : length < 65_536 ? 4 : 10);
-    const view = new DataView(header.buffer);
-    header[0] = 0x80 | opcode;
-    if (length < 126) header[1] = length;
-    else if (length < 65_536) {
-      header[1] = 126;
-      view.setUint16(2, length);
+    const headerLen = length < 126 ? 2 : length < 65_536 ? 4 : 10;
+    const frame = new Uint8Array(headerLen + length);
+    frame[0] = 0x80 | opcode;
+    if (length < 126) {
+      frame[1] = length;
+    } else if (length < 65_536) {
+      frame[1] = 126;
+      frame[2] = length >>> 8;
+      frame[3] = length & 0xff;
     } else {
-      header[1] = 127;
-      view.setBigUint64(2, BigInt(length));
+      frame[1] = 127;
+      const hi = Math.floor(length / 0x100000000);
+      const lo = length >>> 0;
+      frame[2] = (hi >>> 24) & 0xff;
+      frame[3] = (hi >>> 16) & 0xff;
+      frame[4] = (hi >>> 8) & 0xff;
+      frame[5] = hi & 0xff;
+      frame[6] = (lo >>> 24) & 0xff;
+      frame[7] = (lo >>> 16) & 0xff;
+      frame[8] = (lo >>> 8) & 0xff;
+      frame[9] = lo & 0xff;
     }
-    socket.write(header);
-    if (length > 0) socket.write(payload);
+    if (length > 0) frame.set(payload, headerLen);
+    socket.write(frame);
+  };
+
+  const writeText = (data: string) => {
+    if (socket.destroyed || !socket.writable) return;
+    if (socket.writableLength > MAX_UNSENT_MESSAGES * options.maxPayload) {
+      socket.destroy();
+      return;
+    }
+    const len = data.length;
+    if (len === 0) {
+      socket.write(EMPTY_TEXT_FRAME);
+      return;
+    }
+    if (len < 126) {
+      const frame = new Uint8Array(2 + len);
+      const { read, written } = textEncoder.encodeInto(data, frame.subarray(2));
+      if (read === len) {
+        frame[0] = 0x80 | OPCODE.text;
+        frame[1] = written;
+        socket.write(frame);
+        return;
+      }
+    } else if (len < 65_536) {
+      const frame = new Uint8Array(4 + len);
+      const { read, written } = textEncoder.encodeInto(data, frame.subarray(4));
+      if (read === len) {
+        frame[0] = 0x80 | OPCODE.text;
+        frame[1] = 126;
+        frame[2] = written >>> 8;
+        frame[3] = written & 0xff;
+        socket.write(frame);
+        return;
+      }
+    }
+    write(OPCODE.text, utf8(data));
   };
 
   const finish = (code: number, reason: string) => {
@@ -260,9 +374,19 @@ export async function acceptWebSocket(
   /** Reads every complete frame received; returns when it needs more bytes. */
   const parse = () => {
     while (reading && readyState !== 3 && available >= 2) {
-      const start = peek(Math.min(available, 14));
-      const first = start[0] ?? 0;
-      const second = start[1] ?? 0;
+      const peekLen = Math.min(available, 14);
+      const firstBuf = chunks[firstChunk]!;
+      let hdr: Uint8Array;
+      let hdrOff: number;
+      if (firstBuf.byteLength - firstOffset >= peekLen) {
+        hdr = firstBuf;
+        hdrOff = firstOffset;
+      } else {
+        hdr = fillHeader(peekLen);
+        hdrOff = 0;
+      }
+      const first = hdr[hdrOff]!;
+      const second = hdr[hdrOff + 1]!;
       const fin = (first & 0x80) !== 0;
       const opcode = first & 0x0f;
       const control = opcode >= 8;
@@ -276,15 +400,26 @@ export async function acceptWebSocket(
         (control && (!fin || length > 125))
       )
         return fail(PROTOCOL_CLOSE_CODES.protocolError, "bad_frame");
-      const view = new DataView(start.buffer, start.byteOffset, start.byteLength);
       if (length === 126) {
         if (available < 4) return;
-        length = view.getUint16(2);
+        length = (hdr[hdrOff + 2]! << 8) | hdr[hdrOff + 3]!;
         offset = 4;
       } else if (length === 127) {
         if (available < 10) return;
-        const big = view.getBigUint64(2);
-        length = big > BigInt(options.maxPayload) ? Number.POSITIVE_INFINITY : Number(big);
+        const hi =
+          ((hdr[hdrOff + 2]! << 24) |
+            (hdr[hdrOff + 3]! << 16) |
+            (hdr[hdrOff + 4]! << 8) |
+            hdr[hdrOff + 5]!) >>>
+          0;
+        const lo =
+          ((hdr[hdrOff + 6]! << 24) |
+            (hdr[hdrOff + 7]! << 16) |
+            (hdr[hdrOff + 8]! << 8) |
+            hdr[hdrOff + 9]!) >>>
+          0;
+        const big = hi * 0x100000000 + lo;
+        length = hi >= 0x200000 || big > options.maxPayload ? Number.POSITIVE_INFINITY : big;
         offset = 10;
       }
       if (!control && (fragments ? fragmentBytes : 0) + length > options.maxPayload)
@@ -292,11 +427,12 @@ export async function acceptWebSocket(
       if (!control && opcode === OPCODE.continuation && (fragments?.length ?? 0) >= maxFragments)
         return fail(options.tooBig.code, options.tooBig.reason);
       if (available < offset + 4 + length) return;
-      const frame = take(offset + 4 + length);
-      const mask = frame.subarray(offset, offset + 4);
-      const payload = frame.subarray(offset + 4);
-      for (let i = 0; i < payload.byteLength; i++)
-        payload[i] = (payload[i] ?? 0) ^ (mask[i & 3] ?? 0);
+      const m0 = hdr[hdrOff + offset]!;
+      const m1 = hdr[hdrOff + offset + 1]!;
+      const m2 = hdr[hdrOff + offset + 2]!;
+      const m3 = hdr[hdrOff + offset + 3]!;
+      skip(offset + 4);
+      const payload = takeUnmasked(length, m0, m1, m2, m3);
 
       if (opcode === OPCODE.close) {
         onClose(payload);
@@ -338,6 +474,7 @@ export async function acceptWebSocket(
   };
 
   socket.on("data", (chunk: Uint8Array) => {
+    if (chunk.byteLength === 0) return;
     chunks.push(chunk);
     available += chunk.byteLength;
     parse();
@@ -368,7 +505,7 @@ export async function acceptWebSocket(
       return readyState;
     },
     send(data: string) {
-      if (readyState === 1) write(OPCODE.text, utf8(data));
+      if (readyState === 1) writeText(data);
     },
     close(code = 1000, reason = "") {
       sendClose(code, reason);

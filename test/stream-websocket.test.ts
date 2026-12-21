@@ -212,4 +212,77 @@ describe("websocket server", () => {
     await client.waitEnd();
     expect(client.ended).toBe(true);
   });
+
+  it("writes each text frame in one socket write with minimal RFC 6455 length headers", async () => {
+    const writes: Uint8Array[] = [];
+    const peer = new Duplex({
+      read() {},
+      write(chunk: Uint8Array, _enc, cb) {
+        writes.push(Uint8Array.from(chunk));
+        cb();
+      },
+    });
+    const socket = await acceptWebSocket(peer, "dGhlIHNhbXBsZSBub25jZQ==", new Uint8Array(0), {
+      maxPayload: 256 * 1024,
+      tooBig: { code: 1009, reason: "too_big" },
+    });
+    writes.length = 0;
+
+    const samples = [
+      { text: "", headerLen: 2 },
+      { text: "hello", headerLen: 2 },
+      { text: "a".repeat(125), headerLen: 2 },
+      // 100 multi-byte chars (< 126 code units, 200 UTF-8 bytes) must use 4-byte extended length.
+      { text: "é".repeat(100), headerLen: 4 },
+      { text: "b".repeat(256), headerLen: 4 },
+      // 40_000 multi-byte chars (< 65_536 code units, 80_000 UTF-8 bytes) must use 10-byte length.
+      { text: "é".repeat(40_000), headerLen: 10 },
+      { text: "c".repeat(70_000), headerLen: 10 },
+    ];
+    for (const sample of samples) {
+      writes.length = 0;
+      socket.send(sample.text);
+      expect(writes).toHaveLength(1);
+      const frame = writes[0]!;
+      const expectedPayload = new TextEncoder().encode(sample.text);
+      expect(frame[0]).toBe(0x81);
+      expect(frame.byteLength).toBe(sample.headerLen + expectedPayload.byteLength);
+      expect(new TextDecoder().decode(frame.subarray(sample.headerLen))).toBe(sample.text);
+    }
+  });
+
+  it("unmasks frames split across uneven chunks and ignores empty chunks", async () => {
+    const peer = new Duplex({
+      read() {},
+      write(_c, _e, cb) {
+        cb();
+      },
+    });
+    const socket = await acceptWebSocket(peer, "dGhlIHNhbXBsZSBub25jZQ==", new Uint8Array(0), {
+      maxPayload: 256 * 1024,
+      tooBig: { code: 1009, reason: "too_big" },
+    });
+    const messages: string[] = [];
+    socket.addEventListener("message", (event) => messages.push(String(event.data)));
+    await Promise.resolve();
+
+    const mask = [0x37, 0xfa, 0x21, 0x3d] as const;
+    const textPayload = `${"alpha-β-".repeat(25)}end`;
+    const raw = new TextEncoder().encode(textPayload);
+    const frame = new Uint8Array(4 + 4 + raw.byteLength);
+    frame[0] = 0x81;
+    frame[1] = 0x80 | 126;
+    frame[2] = raw.byteLength >>> 8;
+    frame[3] = raw.byteLength & 0xff;
+    frame.set(mask, 4);
+    for (let i = 0; i < raw.byteLength; i++) frame[8 + i] = raw[i]! ^ mask[i & 3]!;
+
+    // Deliver header split at 1, 2, 3 bytes, empty chunks, and uneven payload slices.
+    const cuts = [0, 1, 3, 6, 9, 14, 21, 60, frame.byteLength];
+    for (let i = 0; i < cuts.length - 1; i++) {
+      peer.emit("data", new Uint8Array(0));
+      peer.emit("data", frame.subarray(cuts[i]!, cuts[i + 1]!));
+    }
+    expect(messages).toEqual([textPayload]);
+  });
 });
