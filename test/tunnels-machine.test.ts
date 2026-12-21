@@ -26,7 +26,9 @@ import {
   ensureCloudflared,
   managedTunnelRoute,
   quickTunnelRoute,
+  type QuickTunnelRouteOptions,
   superviseTunnel,
+  type SuperviseTunnelOptions,
   type TunnelState,
   type TunnelSupervisor,
 } from "../src/tunnels/index.ts";
@@ -38,11 +40,18 @@ const descriptor: MachineDescriptor = {
   exposure: "public",
 };
 
-const QUICK_LINES = [
-  "2026-12-16T10:00:00Z INF Requesting new quick Tunnel on trycloudflare.com...",
-  "2026-12-16T10:00:01Z INF |  https://calm-river-demo-test.trycloudflare.com  |",
-];
 const CONNECTED = "2026-12-16T10:00:02Z INF Registered tunnel connection connIndex=0";
+const connectedQuick = {
+  lines: [
+    "2026-12-16T10:00:00Z INF Requesting new quick Tunnel on trycloudflare.com...",
+    "2026-12-16T10:00:01Z INF |  https://calm-river-demo-test.trycloudflare.com  |",
+    CONNECTED,
+  ],
+};
+const changingUrl = [
+  { lines: ["INF https://first-name-aaaa.trycloudflare.com", CONNECTED] },
+  { lines: ["INF https://second-name-bbbb.trycloudflare.com", CONNECTED] },
+];
 
 interface RunPlan {
   /** Lines written to stderr at start. */
@@ -87,6 +96,12 @@ setInterval(() => { if (fs.existsSync(bin + ".exit" + index)) process.exit(Numbe
   chmodSync(bin, 0o755);
   return {
     bin,
+    superviseQuick(options: Omit<SuperviseTunnelOptions, "cloudflared" | "mode"> = {}) {
+      return supervise({ cloudflared: bin, mode: quickOrigin, ...options });
+    },
+    quickRoute(options: Omit<QuickTunnelRouteOptions, "cloudflared"> = {}) {
+      return quickTunnelRoute({ cloudflared: bin, ...options });
+    },
     runs: () =>
       existsSync(`${bin}.runs`)
         ? readFileSync(`${bin}.runs`, "utf8")
@@ -210,12 +225,10 @@ describe("cloudflaredAsset", () => {
 
 describe("superviseTunnel", () => {
   it("starts, reads the quick tunnel's URL, connects and reports each state once", async () => {
-    const fake = fakeCloudflared([{ lines: [...QUICK_LINES, CONNECTED] }]);
+    const fake = fakeCloudflared([connectedQuick]);
     const states: TunnelState[] = [];
     const lines: string[] = [];
-    const supervisor = supervise({
-      cloudflared: fake.bin,
-      mode: quickOrigin,
+    const supervisor = fake.superviseQuick({
       onState: (s) => states.push(s),
       onLine: (l) => lines.push(l),
     });
@@ -245,7 +258,7 @@ describe("superviseTunnel", () => {
         ],
       },
     ]);
-    const supervisor = supervise({ cloudflared: fake.bin, mode: quickOrigin });
+    const supervisor = fake.superviseQuick();
     expect(await supervisor.ready()).toBe("https://real-name-here.trycloudflare.com");
   });
 
@@ -285,7 +298,7 @@ describe("superviseTunnel", () => {
   it("rejects ready with tunnel_ready_timeout on its clock while cloudflared stays silent", async () => {
     const fake = fakeCloudflared([{ lines: [] }]);
     const clock = fakeClock();
-    const supervisor = supervise({ cloudflared: fake.bin, mode: quickOrigin, clock: clock.clock });
+    const supervisor = fake.superviseQuick({ clock: clock.clock });
     const ready = supervisor.ready({ timeoutMs: 15_000 }).catch((e: unknown) => e);
     await waitFor(() => fake.runs().length === 1, "the process");
     clock.advance(14_999);
@@ -301,8 +314,8 @@ describe("superviseTunnel", () => {
   it("does not hand a quick tunnel the parent's TUNNEL_TOKEN", async () => {
     process.env.TUNNEL_TOKEN = "parent-token";
     try {
-      const fake = fakeCloudflared([{ lines: [...QUICK_LINES, CONNECTED] }]);
-      const supervisor = supervise({ cloudflared: fake.bin, mode: quickOrigin });
+      const fake = fakeCloudflared([connectedQuick]);
+      const supervisor = fake.superviseQuick();
       await supervisor.ready();
       expect(fake.runs()[0]?.token).toBeNull();
     } finally {
@@ -314,13 +327,11 @@ describe("superviseTunnel", () => {
     const fake = fakeCloudflared([
       { lines: ["INF start"], exitAfterMs: 0 },
       { lines: ["INF start"], exitAfterMs: 0 },
-      { lines: [...QUICK_LINES, CONNECTED] },
+      connectedQuick,
     ]);
     const clock = fakeClock();
     const states: TunnelState[] = [];
-    const supervisor = supervise({
-      cloudflared: fake.bin,
-      mode: quickOrigin,
+    const supervisor = fake.superviseQuick({
       clock: clock.clock,
       backoff: noJitter,
       onState: (s) => states.push(s),
@@ -346,9 +357,7 @@ describe("superviseTunnel", () => {
   it("caps the delay at maxMs", async () => {
     const fake = fakeCloudflared([{ exitAfterMs: 0 }]);
     const clock = fakeClock();
-    supervise({
-      cloudflared: fake.bin,
-      mode: quickOrigin,
+    fake.superviseQuick({
       clock: clock.clock,
       backoff: { initialMs: 1000, maxMs: 2500, factor: 2, jitter: 0 },
       maxRestarts: 10,
@@ -364,9 +373,7 @@ describe("superviseTunnel", () => {
     const fake = fakeCloudflared([{ exitAfterMs: 0, exitCode: 3 }]);
     const clock = fakeClock();
     const states: TunnelState[] = [];
-    const supervisor = supervise({
-      cloudflared: fake.bin,
-      mode: quickOrigin,
+    const supervisor = fake.superviseQuick({
       clock: clock.clock,
       backoff: noJitter,
       maxRestarts: 3,
@@ -390,15 +397,9 @@ describe("superviseTunnel", () => {
   });
 
   it("starts the count over after a run that stayed connected for a while", async () => {
-    const fake = fakeCloudflared([
-      { exitAfterMs: 0 },
-      { lines: [...QUICK_LINES, CONNECTED] },
-      { lines: [...QUICK_LINES, CONNECTED] },
-    ]);
+    const fake = fakeCloudflared([{ exitAfterMs: 0 }, connectedQuick, connectedQuick]);
     const clock = fakeClock();
-    const supervisor = supervise({
-      cloudflared: fake.bin,
-      mode: quickOrigin,
+    const supervisor = fake.superviseQuick({
       clock: clock.clock,
       backoff: noJitter,
       maxRestarts: 2,
@@ -415,14 +416,9 @@ describe("superviseTunnel", () => {
   });
 
   it("gives a restarted quick tunnel the URL its new process printed", async () => {
-    const fake = fakeCloudflared([
-      { lines: ["INF https://first-name-aaaa.trycloudflare.com", CONNECTED] },
-      { lines: ["INF https://second-name-bbbb.trycloudflare.com", CONNECTED] },
-    ]);
+    const fake = fakeCloudflared(changingUrl);
     const clock = fakeClock();
-    const supervisor = supervise({
-      cloudflared: fake.bin,
-      mode: quickOrigin,
+    const supervisor = fake.superviseQuick({
       clock: clock.clock,
       backoff: noJitter,
     });
@@ -436,11 +432,9 @@ describe("superviseTunnel", () => {
   });
 
   it("stops cleanly with SIGTERM and leaves no process behind", async () => {
-    const fake = fakeCloudflared([{ lines: [...QUICK_LINES, CONNECTED] }]);
+    const fake = fakeCloudflared([connectedQuick]);
     const states: TunnelState[] = [];
-    const supervisor = supervise({
-      cloudflared: fake.bin,
-      mode: quickOrigin,
+    const supervisor = fake.superviseQuick({
       onState: (s) => states.push(s),
     });
     await supervisor.ready();
@@ -455,11 +449,9 @@ describe("superviseTunnel", () => {
   });
 
   it("kills with SIGKILL once the grace period passes on the clock", async () => {
-    const fake = fakeCloudflared([{ lines: [...QUICK_LINES, CONNECTED], ignoreSigterm: true }]);
+    const fake = fakeCloudflared([{ ...connectedQuick, ignoreSigterm: true }]);
     const clock = fakeClock();
-    const supervisor = supervise({
-      cloudflared: fake.bin,
-      mode: quickOrigin,
+    const supervisor = fake.superviseQuick({
       clock: clock.clock,
       stopGraceMs: 5000,
     });
@@ -482,9 +474,7 @@ describe("superviseTunnel", () => {
   it("cancels a pending restart when stopped", async () => {
     const fake = fakeCloudflared([{ exitAfterMs: 0 }]);
     const clock = fakeClock();
-    const supervisor = supervise({
-      cloudflared: fake.bin,
-      mode: quickOrigin,
+    const supervisor = fake.superviseQuick({
       clock: clock.clock,
       backoff: noJitter,
     });
@@ -515,7 +505,7 @@ describe("superviseTunnel", () => {
 
   it("honours an abort signal on ready", async () => {
     const fake = fakeCloudflared([{ lines: ["INF nothing yet"] }]);
-    const supervisor = supervise({ cloudflared: fake.bin, mode: quickOrigin });
+    const supervisor = fake.superviseQuick();
     const controller = new AbortController();
     const ready = supervisor.ready({ signal: controller.signal });
     controller.abort(new Error("gave up"));
@@ -527,10 +517,8 @@ describe("superviseTunnel", () => {
 
   it("records a span per run, and a failing recorder changes nothing", async () => {
     const spans: Span[] = [];
-    const fake = fakeCloudflared([{ lines: [...QUICK_LINES, CONNECTED] }]);
-    const supervisor = supervise({
-      cloudflared: fake.bin,
-      mode: quickOrigin,
+    const fake = fakeCloudflared([connectedQuick]);
+    const supervisor = fake.superviseQuick({
       trace: { record: (s) => void spans.push(s), byTrace: () => [] },
     });
     await supervisor.ready();
@@ -543,10 +531,8 @@ describe("superviseTunnel", () => {
       attributes: { mode: "quick" },
     });
 
-    const fake2 = fakeCloudflared([{ lines: [...QUICK_LINES, CONNECTED] }]);
-    const quiet = supervise({
-      cloudflared: fake2.bin,
-      mode: quickOrigin,
+    const fake2 = fakeCloudflared([connectedQuick]);
+    const quiet = fake2.superviseQuick({
       trace: {
         record: () => {
           throw new Error("sink down");
@@ -560,10 +546,8 @@ describe("superviseTunnel", () => {
   });
 
   it("survives callbacks that throw", async () => {
-    const fake = fakeCloudflared([{ lines: [...QUICK_LINES, CONNECTED] }]);
-    const supervisor = supervise({
-      cloudflared: fake.bin,
-      mode: quickOrigin,
+    const fake = fakeCloudflared([connectedQuick]);
+    const supervisor = fake.superviseQuick({
       onState: () => {
         throw new Error("host bug");
       },
@@ -576,13 +560,13 @@ describe("superviseTunnel", () => {
 });
 
 describe("tunnel routes", () => {
-  const origin = { host: "127.0.0.1", port: 4555 };
+  const { origin } = quickOrigin;
   const quick = { initialMs: 1, maxMs: 2, jitter: 0 };
   const reachable = async () => ({ ok: true as const, latencyMs: 0, descriptor });
 
   it("publishes a quick tunnel, names https and wss, and closes the process", async () => {
-    const fake = fakeCloudflared([{ lines: [...QUICK_LINES, CONNECTED] }]);
-    const route = quickTunnelRoute({ cloudflared: fake.bin, backoff: quick, probe: reachable });
+    const fake = fakeCloudflared([connectedQuick]);
+    const route = fake.quickRoute({ backoff: quick, probe: reachable });
     expect(route.id).toBe("quick-tunnel");
     expect(route.needsEnvelope).toBe(true);
     const published = await route.publish!(origin);
@@ -599,13 +583,9 @@ describe("tunnel routes", () => {
   });
 
   it("reports the quick tunnel's new endpoint when cloudflared restarts at another URL", async () => {
-    const fake = fakeCloudflared([
-      { lines: ["INF https://first-name-aaaa.trycloudflare.com", CONNECTED] },
-      { lines: ["INF https://second-name-bbbb.trycloudflare.com", CONNECTED] },
-    ]);
+    const fake = fakeCloudflared(changingUrl);
     const changes: RouteEndpoint[] = [];
-    const published = await quickTunnelRoute({
-      cloudflared: fake.bin,
+    const published = await fake.quickRoute({
       backoff: quick,
       probe: reachable,
     }).publish!(origin, { onEndpoint: (endpoint) => changes.push(endpoint) });
@@ -625,14 +605,10 @@ describe("tunnel routes", () => {
   });
 
   it("follows a URL that changes while publish waits for reachability", async () => {
-    const fake = fakeCloudflared([
-      { lines: ["INF https://first-name-aaaa.trycloudflare.com", CONNECTED] },
-      { lines: ["INF https://second-name-bbbb.trycloudflare.com", CONNECTED] },
-    ]);
+    const fake = fakeCloudflared(changingUrl);
     const probed: string[] = [];
     const changes: RouteEndpoint[] = [];
-    const published = await quickTunnelRoute({
-      cloudflared: fake.bin,
+    const published = await fake.quickRoute({
       backoff: quick,
       probe: async (endpoint) => {
         probed.push(endpoint.httpUrl);
@@ -651,8 +627,7 @@ describe("tunnel routes", () => {
 
   it("rejects publish with tunnel_ready_timeout when cloudflared stays silent, and stops it", async () => {
     const fake = fakeCloudflared([{ lines: [] }]);
-    const route = quickTunnelRoute({
-      cloudflared: fake.bin,
+    const route = fake.quickRoute({
       connectTimeoutMs: 200,
       probe: reachable,
     });
@@ -661,7 +636,7 @@ describe("tunnel routes", () => {
   });
 
   it("resolves the binary through a function", async () => {
-    const fake = fakeCloudflared([{ lines: [...QUICK_LINES, CONNECTED] }]);
+    const fake = fakeCloudflared([connectedQuick]);
     const published = await quickTunnelRoute({
       cloudflared: () => Promise.resolve(fake.bin),
       probe: reachable,
@@ -673,7 +648,7 @@ describe("tunnel routes", () => {
   it("refuses a non-loopback origin without starting a process", async () => {
     const fake = fakeCloudflared([{ lines: [CONNECTED] }]);
     for (const route of [
-      quickTunnelRoute({ cloudflared: fake.bin }),
+      fake.quickRoute(),
       managedTunnelRoute({
         cloudflared: fake.bin,
         hostname: "box.example.com",
@@ -689,17 +664,16 @@ describe("tunnel routes", () => {
 
   it("rejects publish with tunnel_exited when cloudflared never connects, and leaves nothing running", async () => {
     const fake = fakeCloudflared([{ lines: ["ERR no"], exitAfterMs: 0 }]);
-    const route = quickTunnelRoute({ cloudflared: fake.bin, backoff: quick });
+    const route = fake.quickRoute({ backoff: quick });
     await expect(route.publish!(origin)).rejects.toMatchObject({ code: "tunnel_exited" });
     expect(fake.runs().every((run) => !alive(run.pid))).toBe(true);
   });
 
   it("resolves publish only once its own public endpoint answers the probe", async () => {
-    const fake = fakeCloudflared([{ lines: [...QUICK_LINES, CONNECTED] }]);
+    const fake = fakeCloudflared([connectedQuick]);
     const probed: RouteEndpoint[] = [];
     let answer!: (result: Awaited<ReturnType<typeof reachable>>) => void;
-    const pending = quickTunnelRoute({
-      cloudflared: fake.bin,
+    const pending = fake.quickRoute({
       probe: (endpoint) => {
         probed.push(endpoint);
         return new Promise((resolve) => (answer = resolve));
@@ -717,10 +691,9 @@ describe("tunnel routes", () => {
   });
 
   it("rejects publish with route_publish_failed when the endpoint never answers, and stops the process", async () => {
-    const fake = fakeCloudflared([{ lines: [...QUICK_LINES, CONNECTED] }]);
+    const fake = fakeCloudflared([connectedQuick]);
     let attempts = 0;
-    const route = quickTunnelRoute({
-      cloudflared: fake.bin,
+    const route = fake.quickRoute({
       readyTimeoutMs: 50,
       probe: async () => {
         attempts += 1;
@@ -737,7 +710,7 @@ describe("tunnel routes", () => {
   it("honours the publish signal and stops the process", async () => {
     const fake = fakeCloudflared([{ lines: ["INF waiting"] }]);
     const controller = new AbortController();
-    const pending = quickTunnelRoute({ cloudflared: fake.bin }).publish!(origin, {
+    const pending = fake.quickRoute().publish!(origin, {
       signal: controller.signal,
     });
     await waitFor(() => fake.runs().length === 1, "the process");
@@ -786,28 +759,16 @@ describe("tunnel routes", () => {
 
   it("probes through the shared probe", async () => {
     const route = quickTunnelRoute({ cloudflared: "unused" });
-    const result = await route.probe(
-      {
-        route: "quick-tunnel",
-        httpUrl: "https://x.trycloudflare.com",
-        wsUrl: "wss://x.trycloudflare.com/fleetlink/ws",
-        needsEnvelope: true,
-      },
-      { fetch: (async () => new Response(JSON.stringify(descriptor))) as typeof fetch },
-    );
+    const endpoint: RouteEndpoint = {
+      route: "quick-tunnel",
+      httpUrl: "https://x.trycloudflare.com",
+      wsUrl: "wss://x.trycloudflare.com/fleetlink/ws",
+      needsEnvelope: true,
+    };
+    const fetch = async () => new Response(JSON.stringify(descriptor));
+    const result = await route.probe(endpoint, { fetch });
     expect(result).toMatchObject({ ok: true, descriptor });
-    const mismatch = await route.probe(
-      {
-        route: "quick-tunnel",
-        httpUrl: "https://x.trycloudflare.com",
-        wsUrl: "wss://x.trycloudflare.com/fleetlink/ws",
-        needsEnvelope: true,
-      },
-      {
-        machineThumbprint: "other",
-        fetch: (async () => new Response(JSON.stringify(descriptor))) as typeof fetch,
-      },
-    );
+    const mismatch = await route.probe(endpoint, { machineThumbprint: "other", fetch });
     expect(mismatch).toMatchObject({ ok: false, code: "machine_mismatch" });
   });
 });
