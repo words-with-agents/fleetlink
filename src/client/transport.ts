@@ -6,11 +6,15 @@ import {
   encodeFrame,
   parseFrame,
   type EnvelopeAcceptFrame,
+  type SealedFrame,
   type StreamFrame,
 } from "../shared/frames.ts";
 import type { KeyPair, PublicJwk } from "../shared/keys.ts";
+import { createOrderedPipeline, type OrderedPipeline } from "../shared/pipeline.ts";
 import type { WebSocketLike } from "../shared/socket.ts";
 import type { Channel, OpenChannelInput } from "../envelope/index.ts";
+
+const CRYPTO_CONCURRENCY = 8;
 
 export interface Transport {
   send(frame: StreamFrame): void;
@@ -92,41 +96,51 @@ export async function sealedTransport(
   let accepted: ((frame: EnvelopeAcceptFrame) => void) | null = null;
   let refused: ((error: FleetlinkError) => void) | null = null;
   // The machine's first sealed frame can arrive while the channel's keys are still being derived.
-  const {
-    promise: ready,
-    resolve: channelReady,
-    reject: channelFailed,
-  } = Promise.withResolvers<Channel>();
-  ready.catch(() => {});
-  // Sealing and opening are async while counters must stay in order, so each direction queues.
-  let outbox = Promise.resolve();
-  let inbox = Promise.resolve();
+  let earlySealed: SealedFrame[] | null = [];
+  let inbox: OrderedPipeline<SealedFrame> | null = null;
+  let outbox: OrderedPipeline<StreamFrame> | null = null;
 
-  const fail = (code: number, error: unknown, fallback: "bad_frame" | "envelope_decrypt_failed") =>
+  const stopPipelines = () => {
+    earlySealed = null;
+    inbox?.stop();
+    outbox?.stop();
+  };
+
+  const fail = (
+    code: number,
+    error: unknown,
+    fallback: "bad_frame" | "envelope_decrypt_failed",
+  ) => {
+    stopPipelines();
     closing.close(code, isFleetlinkError(error) ? error.code : fallback);
+  };
 
   socket.addEventListener("message", (event) => {
     const frame = typeof event.data === "string" ? parseFrame(event.data) : null;
-    if (!frame) return closing.close(CLOSE_CODES.badFrame, "bad_frame");
+    if (!frame) {
+      stopPipelines();
+      return closing.close(CLOSE_CODES.badFrame, "bad_frame");
+    }
     if (!acceptSeen) {
-      if (frame.t !== "env-accept" || !accepted)
+      if (frame.t !== "env-accept" || !accepted) {
+        stopPipelines();
         return closing.close(CLOSE_CODES.badFrame, "envelope_required");
+      }
       acceptSeen = true;
       return accepted(frame);
     }
-    if (frame.t !== "sealed") return closing.close(CLOSE_CODES.badFrame, "envelope_required");
-    inbox = inbox.then(async () => {
-      try {
-        const channel = await ready;
-        if (socket.readyState === 1) frames.deliver(await channel.open(frame));
-      } catch (error) {
-        fail(CLOSE_CODES.badFrame, error, "envelope_decrypt_failed");
-      }
-    });
+    if (frame.t !== "sealed") {
+      stopPipelines();
+      return closing.close(CLOSE_CODES.badFrame, "envelope_required");
+    }
+    if (socket.readyState !== 1) return stopPipelines();
+    if (inbox) inbox.push(frame);
+    else earlySealed?.push(frame);
   });
-  socket.addEventListener("close", () =>
-    refused?.(new FleetlinkError("connection_closed", "The socket closed during the handshake.")),
-  );
+  socket.addEventListener("close", () => {
+    stopPipelines();
+    refused?.(new FleetlinkError("connection_closed", "The socket closed during the handshake."));
+  });
 
   let channel: Channel;
   try {
@@ -143,22 +157,39 @@ export async function sealedTransport(
         }),
     });
   } catch (error) {
-    channelFailed(error);
+    stopPipelines();
     throw error;
   }
   refused = null;
-  channelReady(channel);
+  inbox = createOrderedPipeline(
+    CRYPTO_CONCURRENCY,
+    (frame) => channel.open(frame),
+    (opened) => {
+      if (socket.readyState !== 1) return stopPipelines();
+      frames.deliver(opened);
+    },
+    (error) => fail(CLOSE_CODES.badFrame, error, "envelope_decrypt_failed"),
+  );
+  outbox = createOrderedPipeline(
+    CRYPTO_CONCURRENCY,
+    (frame) => channel.seal(frame),
+    (sealed) => {
+      if (socket.readyState !== 1) return stopPipelines();
+      socket.send(encodeFrame(sealed));
+    },
+    (error) => fail(CLOSE_CODES.internal, error, "bad_frame"),
+  );
+  if (socket.readyState !== 1) {
+    stopPipelines();
+  } else if (earlySealed) {
+    const buffered = earlySealed;
+    earlySealed = null;
+    for (const frame of buffered) inbox.push(frame);
+  }
   return {
     send(frame) {
-      outbox = outbox.then(async () => {
-        if (socket.readyState !== 1) return;
-        try {
-          const sealed = await channel.seal(frame);
-          if (socket.readyState === 1) socket.send(encodeFrame(sealed));
-        } catch (error) {
-          fail(CLOSE_CODES.internal, error, "bad_frame");
-        }
-      });
+      if (socket.readyState !== 1) return;
+      outbox?.push(frame);
     },
     onFrame: frames.onFrame,
     get closedFor() {

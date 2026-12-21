@@ -139,6 +139,7 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
 
   const stopRevocations = options.pairing.onRevoke((event) => {
     if (event.kind !== "session") return;
+    deps.traces.forget?.(event.id);
     for (const connection of connections)
       if (connection.sessionId === event.id)
         connection.close(CLOSE_CODES.revoked, "session_revoked");
