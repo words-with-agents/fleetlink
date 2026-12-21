@@ -24,6 +24,7 @@ import {
   type SubscribeResult,
 } from "../shared/frames.ts";
 import type { RouteEndpoint } from "../shared/route.ts";
+import { createOrderedPipeline, type OrderedPipeline } from "../shared/pipeline.ts";
 import type { WebSocketLike } from "../shared/socket.ts";
 import type { ActiveSpan, Span, SpanRecorder } from "../shared/trace.ts";
 import { machineDeadlineMs } from "../shared/wire.ts";
@@ -54,10 +55,15 @@ export interface ConnectionDeps {
 export interface TraceOwners {
   claim(sessionId: string, traceId: string): void;
   owns(sessionId: string, traceId: string): boolean;
+  forget?(sessionId: string): void;
 }
 
 /** Traces remembered per session, oldest forgotten first. */
 const TRACES_PER_SESSION = 256;
+/** Global cap across all sessions so long-lived endpoints keep bounded memory. */
+const MAX_OWNED_TRACES = 16_384;
+/** Bounded crypto concurrency per encrypted connection. */
+const SEAL_CONCURRENCY = 8;
 
 export function createTraceOwners(recorder: SpanRecorder | undefined): TraceOwners {
   const owners = new Map<string, string>();
@@ -67,15 +73,36 @@ export function createTraceOwners(recorder: SpanRecorder | undefined): TraceOwne
       // A trace the recorder already holds spans of belongs to someone else, even once forgotten.
       if (owners.has(traceId) || spansFor(recorder, traceId).length > 0) return;
       owners.set(traceId, sessionId);
-      const traces = bySession.get(sessionId) ?? new Set<string>();
-      bySession.set(sessionId, traces);
+      let traces = bySession.get(sessionId);
+      if (!traces) {
+        traces = new Set<string>();
+        bySession.set(sessionId, traces);
+      }
       traces.add(traceId);
-      if (traces.size <= TRACES_PER_SESSION) return;
-      const [oldest] = traces;
-      traces.delete(oldest!);
-      owners.delete(oldest!);
+      if (traces.size > TRACES_PER_SESSION) {
+        const oldest = traces.values().next().value!;
+        traces.delete(oldest);
+        owners.delete(oldest);
+      }
+      while (owners.size > MAX_OWNED_TRACES) {
+        const first = owners.entries().next().value;
+        if (!first) break;
+        const [oldestTrace, oldestSession] = first;
+        owners.delete(oldestTrace);
+        const set = bySession.get(oldestSession);
+        if (set) {
+          set.delete(oldestTrace);
+          if (set.size === 0) bySession.delete(oldestSession);
+        }
+      }
     },
     owns: (sessionId, traceId) => owners.get(traceId) === sessionId,
+    forget(sessionId) {
+      const traces = bySession.get(sessionId);
+      if (!traces) return;
+      for (const traceId of traces) owners.delete(traceId);
+      bySession.delete(sessionId);
+    },
   };
 }
 
@@ -134,7 +161,7 @@ export function openConnection(
   let heartbeat: unknown;
   let handshakeTimer: unknown;
   let expiryTimer: unknown;
-  let outbox = Promise.resolve();
+  let outbox: OrderedPipeline<StreamFrame> | null = null;
   const subscriptions = new Map<string, Subscription>();
   const pending = new Map<string, (error: FleetlinkError) => void>();
 
@@ -154,6 +181,8 @@ export function openConnection(
   const cleanup = () => {
     if (closed) return;
     closed = true;
+    outbox?.stop();
+    outbox = null;
     clock.clearTimeout(heartbeat);
     clock.clearTimeout(handshakeTimer);
     clock.clearTimeout(expiryTimer);
@@ -171,16 +200,21 @@ export function openConnection(
     if (closed || socket.readyState !== 1) return;
     if (expired()) return connection.close(CLOSE_CODES.revoked, "session_invalid");
     if (!channel) return socket.send(encodeFrame(frame));
-    const sealing = channel;
-    // Sealing is async and counters must leave in order, so frames queue behind each other.
-    outbox = outbox
-      .then(async () => {
-        const sealed = await sealing.seal(frame);
-        if (socket.readyState === 1) socket.send(encodeFrame(sealed));
-      })
-      .catch((error: unknown) =>
-        connection.close(CLOSE_CODES.internal, fleetlinkError(error, "internal_error").code),
+    if (!outbox) {
+      const sealing = channel;
+      // Sealing assigns counters synchronously, so up to SEAL_CONCURRENCY frames encrypt side by
+      // side while wire writes stay strictly ordered and stop immediately on close.
+      outbox = createOrderedPipeline(
+        SEAL_CONCURRENCY,
+        (next) => sealing.seal(next),
+        (sealed) => {
+          if (!closed && socket.readyState === 1) socket.send(encodeFrame(sealed));
+        },
+        (error) =>
+          connection.close(CLOSE_CODES.internal, fleetlinkError(error, "internal_error").code),
       );
+    }
+    outbox.push(frame);
   };
 
   const deliver = (topic: string, subscription: Subscription, event: LoggedEvent) => {

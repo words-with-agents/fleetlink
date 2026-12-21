@@ -669,4 +669,53 @@ describe("device transport on the real channel", () => {
       expect(socket.closed).toEqual({ code: 4400, reason: "envelope_decrypt_failed" }),
     );
   });
+
+  it("preserves frame order across a pipelined burst and stops on a tampered frame", async () => {
+    const { socket, transport, machineChannel } = await connected();
+    const received: number[] = [];
+    transport.onFrame((frame) => {
+      if (frame.t === "ping") received.push(frame.ts);
+    });
+    const frames = await Promise.all(
+      Array.from({ length: 24 }, (_, ts) => machineChannel.seal({ t: "ping", ts })),
+    );
+    for (const frame of frames) socket.receive(frame);
+    await vi.waitFor(() => expect(received).toHaveLength(24));
+    expect(received).toEqual(Array.from({ length: 24 }, (_, ts) => ts));
+
+    for (let ts = 0; ts < 20; ts++) transport.send({ t: "pong", ts });
+    await vi.waitFor(() => expect(socket.sent).toHaveLength(21));
+    const opened = await Promise.all(
+      socket.sent.slice(1).map((frame) => machineChannel.open(frame as SealedFrame)),
+    );
+    expect(opened.map((frame) => (frame.t === "pong" ? frame.ts : -1))).toEqual(
+      Array.from({ length: 20 }, (_, ts) => ts),
+    );
+
+    const beforeTamper = await machineChannel.seal({ t: "ping", ts: 100 });
+    const tampered = await machineChannel.seal({ t: "ping", ts: 101 });
+    const afterTamper = await machineChannel.seal({ t: "ping", ts: 102 });
+    socket.receive(beforeTamper);
+    socket.receive({ ...tampered, d: flip(tampered.d, 0) });
+    socket.receive(afterTamper);
+    await vi.waitFor(() =>
+      expect(socket.closed).toEqual({ code: 4400, reason: "envelope_decrypt_failed" }),
+    );
+    expect(received).toContain(100);
+    expect(received).not.toContain(101);
+    expect(received).not.toContain(102);
+  });
+
+  it("drops queued outbound frames without sealing them after close", async () => {
+    const { socket, transport } = await connected();
+    const spy = vi.spyOn(crypto.subtle, "encrypt");
+    try {
+      for (let ts = 0; ts < 100; ts++) transport.send({ t: "pong", ts });
+      socket.close(1000, "bye");
+      await new Promise((r) => setTimeout(r, 30));
+      expect(spy.mock.calls.length).toBeLessThanOrEqual(8);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

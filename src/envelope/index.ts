@@ -159,8 +159,26 @@ async function hkdfKeys(
 /** 4 zero bytes then the counter as uint64 big-endian. */
 function counterIv(n: number): Uint8Array<ArrayBuffer> {
   const iv = new Uint8Array(IV_BYTES);
-  new DataView(iv.buffer).setBigUint64(4, BigInt(n));
+  const hi = Math.floor(n / 0x100000000);
+  const lo = n >>> 0;
+  iv[4] = (hi >>> 24) & 0xff;
+  iv[5] = (hi >>> 16) & 0xff;
+  iv[6] = (hi >>> 8) & 0xff;
+  iv[7] = hi & 0xff;
+  iv[8] = (lo >>> 24) & 0xff;
+  iv[9] = (lo >>> 16) & 0xff;
+  iv[10] = (lo >>> 8) & 0xff;
+  iv[11] = lo & 0xff;
   return iv;
+}
+
+/** Appends decimal ASCII digits of a non-negative integer `n` to a pre-encoded UTF-8 prefix. */
+function aadWithCounter(prefix: Uint8Array, n: number): Uint8Array<ArrayBuffer> {
+  const digits = String(n);
+  const out = new Uint8Array(prefix.byteLength + digits.length);
+  out.set(prefix);
+  for (let i = 0; i < digits.length; i++) out[prefix.byteLength + i] = digits.charCodeAt(i);
+  return out;
 }
 
 function createChannel(input: {
@@ -175,7 +193,8 @@ function createChannel(input: {
   let sent = 0;
   let expected = 0;
   let broken: FleetlinkError | null = null;
-  const aad = (direction: Direction, n: number) => utf8(`${sessionId}|${direction}|${n}`);
+  const sendAadPrefix = utf8(`${sessionId}|${input.send}|`);
+  const receiveAadPrefix = utf8(`${sessionId}|${input.receive}|`);
   const fail = (code: ErrorCode, message: string): never => {
     broken = refuse(code, message);
     throw broken;
@@ -189,7 +208,12 @@ function createChannel(input: {
       if (!Number.isSafeInteger(sent)) throw refuse("envelope_replay", "The send counter ran out.");
       const n = sent++;
       const ciphertext = await crypto.subtle.encrypt(
-        { name: "AES-GCM", iv: counterIv(n), additionalData: aad(input.send, n), tagLength: 128 },
+        {
+          name: "AES-GCM",
+          iv: counterIv(n),
+          additionalData: aadWithCounter(sendAadPrefix, n),
+          tagLength: 128,
+        },
         input.sendKey,
         utf8(JSON.stringify(frame)),
       );
@@ -209,7 +233,7 @@ function createChannel(input: {
             {
               name: "AES-GCM",
               iv: counterIv(n),
-              additionalData: aad(input.receive, n),
+              additionalData: aadWithCounter(receiveAadPrefix, n),
               tagLength: 128,
             },
             input.receiveKey,

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { FleetlinkError } from "../src/shared/errors.ts";
 import type { Span, SpanRecorder } from "../src/shared/trace.ts";
+import { createTraceOwners } from "../src/stream/connection.ts";
 import { startSpan } from "../src/trace/index.ts";
 import {
   CLOSE_CODES,
@@ -971,5 +972,19 @@ describe("machine endpoint sockets", () => {
     const client = await open();
     await endpoint.close();
     expect((await client.closed).code).toBe(CLOSE_CODES.goingAway);
+  });
+
+  it("bounds trace ownership globally across sessions and forgets revoked sessions", () => {
+    const owners = createTraceOwners(undefined);
+    for (let s = 0; s < 700; s++) {
+      const sid = `s-${s}`;
+      for (let t = 0; t < 30; t++) {
+        owners.claim(sid, `${s}-${t}`);
+      }
+    }
+    expect(owners.owns("s-0", "0-0")).toBe(false);
+    expect(owners.owns("s-699", "699-29")).toBe(true);
+    owners.forget?.("s-699");
+    expect(owners.owns("s-699", "699-29")).toBe(false);
   });
 });
