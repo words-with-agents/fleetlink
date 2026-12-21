@@ -94,6 +94,8 @@ interface Subscription {
   epoch: string | undefined;
   /** The socket this topic is subscribed on, once its `res` arrived. */
   liveOn: Live | null;
+  /** The socket on which `subscribe` was actually sent for this subscription. */
+  sentOn: Live | null;
   /** Settles with the `subscribe` request in flight, so an unsubscribe goes after it. */
   subscribing: Promise<void>;
 }
@@ -302,8 +304,9 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
 
   const subscribeOn = (session: Live, subscription: Subscription) => {
     const { topic } = subscription;
-    const go = () => {
-      if (subscriptions.get(topic) !== subscription || live !== session) return;
+    const go = (): Promise<void> => {
+      if (subscriptions.get(topic) !== subscription || live !== session) return Promise.resolve();
+      subscription.sentOn = session;
       const params: SubscribeParams =
         subscription.cursor === null
           ? { topic }
@@ -312,7 +315,7 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
               from: subscription.cursor,
               ...(subscription.epoch === undefined ? {} : { epoch: subscription.epoch }),
             };
-      subscription.subscribing = new Promise((resolve) =>
+      return new Promise((resolve) =>
         send(BUILT_IN_METHODS.subscribe, params, requestTimeoutMs, null, (error) => {
           resolve();
           if (subscriptions.get(topic) !== subscription) return;
@@ -329,8 +332,7 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
       );
     };
     const prior = session.unsubscribing.get(topic);
-    if (prior) void prior.then(go);
-    else go();
+    subscription.subscribing = prior ? prior.then(go) : go();
   };
 
   const subscribe = (
@@ -346,6 +348,7 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
         cursor: subscribeOptions.cursor?.seq ?? null,
         epoch: subscribeOptions.cursor?.epoch,
         liveOn: null,
+        sentOn: null,
         subscribing: Promise.resolve(),
       };
       subscriptions.set(topic, subscription);
@@ -362,7 +365,7 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
       const done = joined.subscribing.then(
         () =>
           new Promise<void>((resolve) => {
-            if (live !== session) return resolve();
+            if (live !== session || joined.sentOn !== session) return resolve();
             send(BUILT_IN_METHODS.unsubscribe, { topic }, requestTimeoutMs, null, () => resolve());
           }),
       );
@@ -513,6 +516,7 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
     transport: Transport,
     endpoint: RouteEndpoint,
     hello: HelloFrame,
+    onLive: (session: Live) => void,
   ): Live => {
     const now = clock.now();
     const session: Live = {
@@ -530,13 +534,19 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
       probe: undefined,
     };
     live = session;
+    onLive(session);
     transport.onFrame((frame) => receive(session, frame));
+    if (live !== session) return session;
     session.heartbeat = clock.setTimeout(() => heartbeat(session), session.heartbeatMs);
     // Topics added by open listeners already subscribe on the live socket.
     const resuming = [...subscriptions.values()];
     setStatus({ state: "open", route: endpoint, attempt: 0, retryAt: null, error: null });
-    for (const subscription of resuming) subscribeOn(session, subscription);
+    for (const subscription of resuming) {
+      if (live !== session) return session;
+      subscribeOn(session, subscription);
+    }
     for (const outgoing of waiting) {
+      if (live !== session) return session;
       waiting.delete(outgoing);
       transmit(session, outgoing);
     }
@@ -678,8 +688,9 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
       connectSpan.end("ok");
       if (hello.endpoints) learn(hello.endpoints);
       abort.signal.throwIfAborted();
-      const session = goLive(opened, transport, endpoint, hello);
-      onClose = (code, reason) => drop(session, closeError(code, transport.closedFor ?? reason));
+      goLive(opened, transport, endpoint, hello, (session) => {
+        onClose = (code, reason) => drop(session, closeError(code, transport.closedFor ?? reason));
+      });
     } catch (error) {
       clock.clearTimeout(attemptTimer);
       const failure = withTrace(error, "internal_error", connectSpan.context.traceId);

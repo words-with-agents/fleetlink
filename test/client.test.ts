@@ -844,4 +844,194 @@ describe("sealed transport", () => {
     expect(sockets.sockets).toHaveLength(1);
     connection.close();
   });
+
+  it("drops and retries when the socket closes synchronously while goLive flushes queued work", async () => {
+    deviceKey ??= await createKeyPair();
+    const clock = countingClock();
+    const endpoints: RouteEndpoint[] = [
+      {
+        route: "primary",
+        httpUrl: "http://127.0.0.1:4321",
+        wsUrl: "ws://127.0.0.1:4321/fleetlink/ws",
+        needsEnvelope: false,
+      },
+    ];
+    const openedSockets: ScriptedSocket[] = [];
+    const Socket = function (url: string) {
+      const sock = new ScriptedSocket(url);
+      openedSockets.push(sock);
+      const attempt = openedSockets.length;
+      sock.addEventListener("open", () => {
+        sock.receive({
+          t: "hello",
+          v: 1,
+          epoch: `e${attempt}`,
+          sessionId: "s1",
+          scopes: ["read"],
+          machine: "machine-thumbprint",
+          heartbeatMs: 10_000,
+        });
+      });
+      sock.onSend = (frame) => {
+        if (attempt === 1 && frame.t === "req") {
+          // Simulates a socket closing synchronously as goLive flushes queued requests.
+          sock.close(1006, "dropped");
+        } else if (frame.t === "req") {
+          sock.receive({
+            t: "res",
+            id: frame.id,
+            ok: true,
+            result: frame.params,
+            trace: frame.trace,
+          });
+        }
+      };
+      return sock;
+    } as unknown as WebSocketConstructor;
+
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = input instanceof Request ? input.url : input.toString();
+      if (url.endsWith("/.well-known/fleetlink"))
+        return new Response(
+          JSON.stringify({
+            v: 1,
+            machineThumbprint: "machine-thumbprint",
+            machineJwk: { kty: "EC", crv: "P-256", x: "machine-x", y: "machine-y" },
+            exposure: "private",
+          }),
+          { status: 200 },
+        );
+      return new Response(JSON.stringify({ ticket: "tk-1" }), { status: 200 });
+    };
+
+    const connection = connect({
+      credential: credentialFor(endpoints, clock),
+      key: deviceKey,
+      routes: [routeNamed("primary")],
+      clock,
+      WebSocket: Socket,
+      wakeups: () => () => {},
+      random: () => 0,
+      fetch: fakeFetch,
+    });
+    connections.push(connection);
+
+    const queued = connection.request("echo", "first");
+    queued.catch(() => {});
+    await until(() => openedSockets[0]?.readyState === 3, "first socket closed during goLive");
+    expect(connection.state).toBe("backoff");
+    await expect(queued).rejects.toMatchObject({ code: "connection_closed" });
+
+    clock.advance(connection.status.retryAt! - clock.now());
+    await until(() => connection.state === "open", "reconnect after goLive close");
+    expect(await connection.request("echo", "recovered")).toBe("recovered");
+  });
+
+  it("serializes rapid subscribe/unsubscribe cycles without sending a duplicate unsubscribe or racing an in-flight unsubscribe", async () => {
+    deviceKey ??= await createKeyPair();
+    const clock = countingClock();
+    const endpoints: RouteEndpoint[] = [
+      {
+        route: "primary",
+        httpUrl: "http://127.0.0.1:4322",
+        wsUrl: "ws://127.0.0.1:4322/fleetlink/ws",
+        needsEnvelope: false,
+      },
+    ];
+    let activeSocket: ScriptedSocket | null = null;
+    const reqs: Array<{ id: string; method: string }> = [];
+    const heldUnsubscribes: Array<{ id: string; trace: string }> = [];
+    const Socket = function (url: string) {
+      const sock = new ScriptedSocket(url);
+      activeSocket = sock;
+      sock.addEventListener("open", () => {
+        sock.receive({
+          t: "hello",
+          v: 1,
+          epoch: "e1",
+          sessionId: "s1",
+          scopes: ["read"],
+          machine: "machine-thumbprint",
+          heartbeatMs: 10_000,
+        });
+      });
+      sock.onSend = (frame) => {
+        if (frame.t !== "req") return;
+        reqs.push({ id: frame.id, method: frame.method });
+        if (frame.method === "subscribe") {
+          sock.receive({
+            t: "res",
+            id: frame.id,
+            ok: true,
+            result: { topic: "t", mode: "snapshot", head: 0 },
+            trace: frame.trace,
+          });
+          sock.receive({ t: "snapshot", topic: "t", seq: 0, data: null });
+        } else if (frame.method === "unsubscribe") {
+          heldUnsubscribes.push({ id: frame.id, trace: frame.trace });
+        }
+      };
+      return sock;
+    } as unknown as WebSocketConstructor;
+
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = input instanceof Request ? input.url : input.toString();
+      if (url.endsWith("/.well-known/fleetlink"))
+        return new Response(
+          JSON.stringify({
+            v: 1,
+            machineThumbprint: "machine-thumbprint",
+            machineJwk: { kty: "EC", crv: "P-256", x: "machine-x", y: "machine-y" },
+            exposure: "private",
+          }),
+          { status: 200 },
+        );
+      return new Response(JSON.stringify({ ticket: "tk-1" }), { status: 200 });
+    };
+
+    const connection = connect({
+      credential: credentialFor(endpoints, clock),
+      key: deviceKey,
+      routes: [routeNamed("primary")],
+      clock,
+      WebSocket: Socket,
+      wakeups: () => () => {},
+      fetch: fakeFetch,
+    });
+    connections.push(connection);
+    await until(() => connection.state === "open", "open");
+
+    const stop1 = connection.subscribe("t", () => {});
+    await until(() => reqs.some((r) => r.method === "subscribe"), "first subscribe");
+
+    // Unsubscribe 1 is now in flight on the wire (held by the server).
+    stop1();
+    await until(() => heldUnsubscribes.length === 1, "first unsubscribe in flight");
+
+    // Mount 2 -> Unmount 2 while Unsubscribe 1 is still in flight, then Mount 3.
+    const stop2 = connection.subscribe("t", () => {});
+    stop2();
+    const stop3 = connection.subscribe("t", () => {});
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Unmount 2 must not send a redundant unsubscribe, and Mount 3 must still wait for Unsubscribe 1.
+    expect(reqs.filter((r) => r.method === "unsubscribe")).toHaveLength(1);
+    expect(reqs.filter((r) => r.method === "subscribe")).toHaveLength(1);
+
+    // Completing Unsubscribe 1 now lets Mount 3 subscribe cleanly.
+    const firstUnsub = heldUnsubscribes[0]!;
+    activeSocket!.receive({
+      t: "res",
+      id: firstUnsub.id,
+      ok: true,
+      result: { topic: "t" },
+      trace: firstUnsub.trace,
+    });
+    await until(
+      () => reqs.filter((r) => r.method === "subscribe").length === 2,
+      "mount 3 subscribe",
+    );
+    stop3();
+  });
 });
