@@ -133,6 +133,7 @@ export async function sealedTransport(
       stopPipelines();
       return closing.close(CLOSE_CODES.badFrame, "envelope_required");
     }
+    if (socket.readyState !== 1) return stopPipelines();
     if (inbox) inbox.push(frame);
     else earlySealed?.push(frame);
   });
@@ -164,7 +165,8 @@ export async function sealedTransport(
     CRYPTO_CONCURRENCY,
     (frame) => channel.open(frame),
     (opened) => {
-      if (socket.readyState === 1) frames.deliver(opened);
+      if (socket.readyState !== 1) return stopPipelines();
+      frames.deliver(opened);
     },
     (error) => fail(CLOSE_CODES.badFrame, error, "envelope_decrypt_failed"),
   );
@@ -172,7 +174,8 @@ export async function sealedTransport(
     CRYPTO_CONCURRENCY,
     (frame) => channel.seal(frame),
     (sealed) => {
-      if (socket.readyState === 1) socket.send(encodeFrame(sealed));
+      if (socket.readyState !== 1) return stopPipelines();
+      socket.send(encodeFrame(sealed));
     },
     (error) => fail(CLOSE_CODES.internal, error, "bad_frame"),
   );

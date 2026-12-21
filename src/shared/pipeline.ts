@@ -61,7 +61,8 @@ export function createOrderedPipeline<T, R>(
     pumping = true;
     try {
       while (!stopped && inFlight.length - fHead < concurrency && qHead < queue.length) {
-        const item = queue[qHead] as T;
+        // Only consumed indices below qHead have been cleared.
+        const item = queue[qHead]!;
         queue[qHead++] = undefined;
         compactQueue();
         const slot: Slot<R> = { settled: false };
@@ -101,14 +102,13 @@ export function createOrderedPipeline<T, R>(
         if (!slot.settled) break;
         inFlight[fHead++] = undefined;
         compactFlight();
-        if (slot.ok) {
-          onResult(slot.value);
-        } else {
-          stop();
-          onError(slot.error);
-          return;
-        }
+        if (!slot.ok) throw slot.error;
+        onResult(slot.value);
       }
+    } catch (error) {
+      stop();
+      onError(error);
+      return;
     } finally {
       flushing = false;
     }

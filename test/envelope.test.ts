@@ -706,13 +706,28 @@ describe("device transport on the real channel", () => {
     expect(received).not.toContain(102);
   });
 
+  it("stops delivery when a socket write throws", async () => {
+    const { socket, transport } = await connected();
+    socket.onSend = () => {
+      throw new Error("write failed");
+    };
+    transport.send(PING);
+    transport.send(PING);
+    await vi.waitFor(() => expect(socket.closed).toEqual({ code: 4500, reason: "bad_frame" }), {
+      timeout: 500,
+    });
+    expect(socket.sent).toHaveLength(2);
+  });
+
   it("drops queued outbound frames without sealing them after close", async () => {
     const { socket, transport } = await connected();
     const spy = vi.spyOn(crypto.subtle, "encrypt");
     try {
       for (let ts = 0; ts < 100; ts++) transport.send({ t: "pong", ts });
-      socket.close(1000, "bye");
-      await new Promise((r) => setTimeout(r, 30));
+      // The peer has yet to acknowledge the close handshake.
+      socket.readyState = 2;
+      await Promise.all(spy.mock.results.map((result) => result.value));
+      await new Promise((resolve) => setTimeout(resolve, 0));
       expect(spy.mock.calls.length).toBeLessThanOrEqual(8);
     } finally {
       spy.mockRestore();

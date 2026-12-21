@@ -208,7 +208,8 @@ export function openConnection(
         SEAL_CONCURRENCY,
         (next) => sealing.seal(next),
         (sealed) => {
-          if (!closed && socket.readyState === 1) socket.send(encodeFrame(sealed));
+          if (closed || socket.readyState !== 1) return outbox?.stop();
+          socket.send(encodeFrame(sealed));
         },
         (error) =>
           connection.close(CLOSE_CODES.internal, fleetlinkError(error, "internal_error").code),
