@@ -12,6 +12,7 @@ import {
   parseFrame,
 } from "../src/index.ts";
 import { fromBase64Url, sha256Base64Url, toBase64Url } from "../src/shared/encoding.ts";
+import { createOrderedPipeline } from "../src/shared/pipeline.ts";
 
 const trace = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
 const jwk = { kty: "EC", crv: "P-256", x: "AAAA", y: "BBBB" } as const;
@@ -212,5 +213,131 @@ describe("helpers", () => {
   it("gives the machine a deadline a second before the client's timeout", () => {
     expect(machineDeadlineMs(15_000)).toBe(14_000);
     expect(machineDeadlineMs(1_500)).toBe(750);
+  });
+});
+
+describe("createOrderedPipeline", () => {
+  it("preserves FIFO result order while bounding concurrency and compacting buffers", async () => {
+    let active = 0;
+    let maxActive = 0;
+    const resolvers = new Map<number, (value: number) => void>();
+    const results: number[] = [];
+    const errors: unknown[] = [];
+
+    const pipeline = createOrderedPipeline<number, number>(
+      3,
+      (item) => {
+        active++;
+        maxActive = Math.max(maxActive, active);
+        return new Promise<number>((resolve) => {
+          resolvers.set(item, (value) => {
+            active--;
+            resolve(value);
+          });
+        });
+      },
+      (value) => results.push(value),
+      (error) => errors.push(error),
+    );
+
+    for (let i = 0; i < 80; i++) pipeline.push(i);
+    expect(maxActive).toBe(3);
+
+    // Resolve each wave in reverse order to force head-of-line buffering.
+    while (resolvers.size > 0) {
+      const keys = [...resolvers.keys()].reverse();
+      for (const key of keys) {
+        const resolve = resolvers.get(key)!;
+        resolvers.delete(key);
+        resolve(key * 10);
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+
+    expect(errors).toEqual([]);
+    expect(maxActive).toBe(3);
+    expect(results).toEqual(Array.from({ length: 80 }, (_, i) => i * 10));
+  });
+
+  it("flushes prior items before reporting a later rejection and drops queued work", async () => {
+    const deferred: Array<{ resolve: (v: string) => void; reject: (e: Error) => void }> = [];
+    const started: number[] = [];
+    const results: string[] = [];
+    const errors: unknown[] = [];
+
+    const pipeline = createOrderedPipeline<number, string>(
+      2,
+      (item) => {
+        started.push(item);
+        return new Promise<string>((resolve, reject) => {
+          deferred[item] = { resolve, reject };
+        });
+      },
+      (value) => results.push(value),
+      (error) => errors.push(error),
+    );
+
+    pipeline.push(0);
+    pipeline.push(1);
+    pipeline.push(2);
+    expect(started).toEqual([0, 1]);
+
+    // Item 1 rejects before item 0 resolves; item 0 must still flush before the error fires.
+    deferred[1]!.reject(new Error("boom-1"));
+    await Promise.resolve();
+    expect(results).toEqual([]);
+    expect(errors).toEqual([]);
+
+    deferred[0]!.resolve("ok-0");
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(results).toEqual(["ok-0"]);
+    expect(errors).toHaveLength(1);
+    expect((errors[0] as Error).message).toBe("boom-1");
+    expect(started).toEqual([0, 1]);
+
+    // Subsequent pushes after error-triggered stop are ignored.
+    pipeline.push(3);
+    expect(started).toEqual([0, 1]);
+  });
+
+  it("handles synchronous throws from start and ignores late settlements after stop()", async () => {
+    const results: string[] = [];
+    const errors: unknown[] = [];
+    let lateResolve!: (value: string) => void;
+
+    const pipeline = createOrderedPipeline<string, string>(
+      2,
+      (item) => {
+        if (item === "sync-throw") throw new Error("sync-boom");
+        return new Promise<string>((resolve) => {
+          lateResolve = resolve;
+        });
+      },
+      (value) => results.push(value),
+      (error) => errors.push(error),
+    );
+
+    pipeline.push("sync-throw");
+    expect(errors).toHaveLength(1);
+    expect((errors[0] as Error).message).toBe("sync-boom");
+
+    const results2: string[] = [];
+    const pipeline2 = createOrderedPipeline<string, string>(
+      2,
+      () =>
+        new Promise<string>((resolve) => {
+          lateResolve = resolve;
+        }),
+      (value) => results2.push(value),
+      () => {},
+    );
+    pipeline2.push("pending");
+    pipeline2.stop();
+    lateResolve("too-late");
+    await Promise.resolve();
+    expect(results2).toEqual([]);
   });
 });

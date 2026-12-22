@@ -3,7 +3,7 @@
 import { getEventListeners } from "node:events";
 import { queryObjects } from "node:v8";
 import { afterEach, describe, expect, it } from "vite-plus/test";
-import { backoffDelay } from "../src/client/backoff.ts";
+import { backoffDelay, browserWakeups } from "../src/client/backoff.ts";
 import { sealedTransport } from "../src/client/transport.ts";
 import {
   acceptChannel,
@@ -1033,5 +1033,51 @@ describe("sealed transport", () => {
       "mount 3 subscribe",
     );
     stop3();
+  });
+
+  it("browserWakeups fires on online and visible visibilitychange, ignores hidden, and detaches on dispose", () => {
+    const windowTarget = new EventTarget();
+    const docTarget = new EventTarget();
+    let visibilityState = "hidden";
+    Object.defineProperty(docTarget, "visibilityState", {
+      get: () => visibilityState,
+      configurable: true,
+    });
+
+    const g = globalThis as Record<string, unknown>;
+    const prevAdd = g.addEventListener;
+    const prevRemove = g.removeEventListener;
+    const prevDoc = g.document;
+    try {
+      g.addEventListener = windowTarget.addEventListener.bind(windowTarget);
+      g.removeEventListener = windowTarget.removeEventListener.bind(windowTarget);
+      g.document = docTarget;
+
+      let wakes = 0;
+      const stop = browserWakeups(() => {
+        wakes++;
+      });
+
+      windowTarget.dispatchEvent(new Event("online"));
+      expect(wakes).toBe(1);
+
+      visibilityState = "hidden";
+      docTarget.dispatchEvent(new Event("visibilitychange"));
+      expect(wakes).toBe(1);
+
+      visibilityState = "visible";
+      docTarget.dispatchEvent(new Event("visibilitychange"));
+      expect(wakes).toBe(2);
+
+      stop();
+      windowTarget.dispatchEvent(new Event("online"));
+      docTarget.dispatchEvent(new Event("visibilitychange"));
+      expect(wakes).toBe(2);
+    } finally {
+      g.addEventListener = prevAdd;
+      g.removeEventListener = prevRemove;
+      if (prevDoc === undefined) delete g.document;
+      else g.document = prevDoc;
+    }
   });
 });
