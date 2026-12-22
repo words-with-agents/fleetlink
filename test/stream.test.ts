@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { FleetlinkError } from "../src/shared/errors.ts";
+import { DEFAULTS } from "../src/shared/wire.ts";
 import type { Span, SpanRecorder } from "../src/shared/trace.ts";
 import { createTraceOwners } from "../src/stream/connection.ts";
 import { startSpan } from "../src/trace/index.ts";
@@ -405,6 +406,23 @@ describe("machine endpoint over HTTP", () => {
       code: "origin_not_loopback",
     });
     await endpoint.close();
+  });
+
+  it("rejects oversized POST bodies on the Node listener and keeps serving afterwards", async () => {
+    const { url } = await start();
+    const oversized = "x".repeat(DEFAULTS.maxFrameBytes + 1024);
+    const rejected = await fetch(`${url}/fleetlink/redeem`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: oversized,
+    });
+    expect(rejected.status).toBe(400);
+    expect(await rejected.json()).toMatchObject({
+      error: { code: "invalid_request", message: "The body is too large." },
+    });
+
+    const healthy = await fetch(`${url}/.well-known/fleetlink`);
+    expect(healthy.status).toBe(200);
   });
 });
 
