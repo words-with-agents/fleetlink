@@ -11,9 +11,11 @@ import {
   tailscaleRoute,
   tunnelEndpoint,
   tunnelRoute,
+  type PublishableRoute,
   type Route,
   type RouteEndpoint,
 } from "../src/routes/index.ts";
+import { managedTunnelRoute, quickTunnelRoute } from "../src/tunnels/index.ts";
 import { FleetlinkError } from "../src/shared/errors.ts";
 import type { Span, SpanRecorder } from "../src/shared/trace.ts";
 import { PROTOCOL_VERSION, type MachineDescriptor } from "../src/shared/wire.ts";
@@ -639,5 +641,26 @@ describe.skipIf(process.env.FLEETLINK_LIVE !== "1")("tailscale, live", () => {
     }
     expect(closed).toBe(true);
     expect(serveStatus()).toBe(before);
+  });
+});
+
+describe("PublishableRoute typing", () => {
+  it("types machine route factories with required publish while keeping Route assignability", async () => {
+    const loop: PublishableRoute = loopbackRoute();
+    const ts: PublishableRoute = tailscaleRoute();
+    const quick: PublishableRoute = quickTunnelRoute({ cloudflared: "/bin/true" });
+    const managed: PublishableRoute = managedTunnelRoute({
+      cloudflared: "/bin/true",
+      hostname: "box.example",
+      connectorToken: "token",
+    });
+    const probeOnly: Route = tunnelRoute("quick-tunnel");
+    const routes: Route[] = [loop, ts, quick, managed, probeOnly];
+    expect(routes).toHaveLength(5);
+    expect("publish" in probeOnly).toBe(false);
+
+    const published = await loop.publish({ host: "127.0.0.1", port: 4100 });
+    expect(published.endpoint.httpUrl).toBe("http://127.0.0.1:4100");
+    await published.close();
   });
 });

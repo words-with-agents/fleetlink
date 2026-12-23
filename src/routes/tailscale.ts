@@ -1,7 +1,7 @@
 // Portions derived from T3 Code (https://github.com/pingdotgg/t3code).
 // Copyright (c) 2026 T3 Tools Inc. MIT License; see NOTICE.
 import { FleetlinkError } from "../shared/errors.ts";
-import { ROUTE_IDS, type Route } from "../shared/route.ts";
+import { ROUTE_IDS, type PublishableRoute } from "../shared/route.ts";
 import { PATHS } from "../shared/wire.ts";
 import { assertLoopbackOrigin } from "./loopback.ts";
 import { loopbackUrlHost, probeEndpoint } from "./probe.ts";
@@ -117,7 +117,7 @@ async function readMagicDnsName(bin: string, timeoutMs: number): Promise<string>
  * `tailscale serve --bg --https=<port> http://<origin>`; `close` turns that mapping off.
  * Node only for `publish`; `probe` runs anywhere.
  */
-export function tailscaleRoute(options: TailscaleRouteOptions = {}): Route {
+export function tailscaleRoute(options: TailscaleRouteOptions = {}): PublishableRoute {
   const bin = options.bin ?? "tailscale";
   const servePort = options.servePort ?? DEFAULT_SERVE_PORT;
   const statusTimeoutMs = options.statusTimeoutMs ?? 1500;

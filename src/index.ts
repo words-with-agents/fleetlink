@@ -47,6 +47,7 @@ export {
   type LoopbackOrigin,
   type ProbeOptions,
   type ProbeResult,
+  type PublishableRoute,
   type PublishedRoute,
   type PublishOptions,
   type Route,

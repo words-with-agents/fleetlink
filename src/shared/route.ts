@@ -76,6 +76,14 @@ export interface Route {
   probe(endpoint: RouteEndpoint, options?: ProbeOptions): Promise<ProbeResult>;
 }
 
+/**
+ * A route that can also publish a machine listener, as `loopbackRoute`, `tailscaleRoute`,
+ * `quickTunnelRoute` and `managedTunnelRoute` return. Assignable to `Route`.
+ */
+export interface PublishableRoute extends Route {
+  publish(origin: LoopbackOrigin, options?: PublishOptions): Promise<PublishedRoute>;
+}
+
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
 
 /** True for `localhost`, `::1`, `[::1]` and any `127.x.y.z`. */

@@ -108,7 +108,7 @@ const listener = await endpoint.listen();
 // To reach it from elsewhere: tailscaleRoute() from fleetlink/routes,
 // or quickTunnelRoute({ cloudflared }) from fleetlink/tunnels with endpoint.listen({ exposure: "public" }).
 const route = loopbackRoute();
-const published = await route.publish!(listener.origin);
+const published = await route.publish(listener.origin);
 endpoint.setEndpoints([published.endpoint]);
 
 const grant = await pairing.createGrant({ scopes: ["read"], label: "phone" });

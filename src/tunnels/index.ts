@@ -30,4 +30,5 @@ export {
   type TunnelAllocatorOptions,
 } from "./allocator.ts";
 export { fileTunnelStore, type FileTunnelStore } from "./file-store.ts";
+export type { PublishableRoute } from "../shared/route.ts";
 export type { TunnelAllocation, TunnelKey, TunnelStore } from "../shared/stores.ts";
