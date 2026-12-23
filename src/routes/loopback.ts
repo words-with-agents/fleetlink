@@ -1,5 +1,10 @@
 import { FleetlinkError } from "../shared/errors.ts";
-import { isLoopbackHost, ROUTE_IDS, type LoopbackOrigin, type Route } from "../shared/route.ts";
+import {
+  isLoopbackHost,
+  ROUTE_IDS,
+  type LoopbackOrigin,
+  type PublishableRoute,
+} from "../shared/route.ts";
 import { PATHS } from "../shared/wire.ts";
 import { loopbackUrlHost, probeEndpoint } from "./probe.ts";
 
@@ -19,7 +24,7 @@ export function assertLoopbackOrigin(origin: LoopbackOrigin): void {
  * Id `loopback`, no envelope. `publish` returns `http://<host>:<port>` and `ws://…/fleetlink/ws`
  * for the origin itself; `probe` reads the descriptor.
  */
-export function loopbackRoute(options: LoopbackRouteOptions = {}): Route {
+export function loopbackRoute(options: LoopbackRouteOptions = {}): PublishableRoute {
   return {
     id: ROUTE_IDS.loopback,
     needsEnvelope: false,

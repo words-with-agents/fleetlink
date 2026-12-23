@@ -15,6 +15,7 @@ import type {
   LoopbackOrigin,
   ProbeOptions,
   ProbeResult,
+  PublishableRoute,
   Route,
   RouteEndpoint,
 } from "../shared/route.ts";
@@ -632,7 +633,7 @@ export interface QuickTunnelRouteOptions {
 }
 
 /** Id `quick-tunnel`, envelope required. `publish` supervises a quick tunnel to the origin. */
-export function quickTunnelRoute(options: QuickTunnelRouteOptions): Route {
+export function quickTunnelRoute(options: QuickTunnelRouteOptions): PublishableRoute {
   return {
     ...tunnelRoute(ROUTE_IDS.quickTunnel),
     async publish(origin, publishOptions) {
@@ -669,7 +670,7 @@ export interface ManagedTunnelRouteOptions {
  * Id `managed-tunnel`, envelope required. `publish` runs the named tunnel; the allocator already
  * pointed its ingress at the origin, so `publish` checks the origin matches.
  */
-export function managedTunnelRoute(options: ManagedTunnelRouteOptions): Route {
+export function managedTunnelRoute(options: ManagedTunnelRouteOptions): PublishableRoute {
   return {
     ...tunnelRoute(ROUTE_IDS.managedTunnel),
     async publish(origin, publishOptions) {
