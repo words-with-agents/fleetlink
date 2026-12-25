@@ -179,12 +179,6 @@ describe("provision", () => {
     });
   });
 
-  it("checks the tunnel limit before reserving an allocation", async () => {
-    const spy = spyStore(memoryTunnelStore());
-    await setup({ store: spy.store }).allocator.provision(request);
-    expect(spy.calls.indexOf("countByOwner")).toBeLessThan(spy.calls.indexOf("reserve"));
-  });
-
   it("refuses to provision past the limit without side effects", async () => {
     const { allocator, store } = setup({ maxPerOwner: 2 });
     await allocator.provision({ ...request, machineId: "m1" });

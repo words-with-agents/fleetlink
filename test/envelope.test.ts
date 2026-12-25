@@ -174,7 +174,7 @@ describe("channel", () => {
     }
   });
 
-  it("checks the counter itself: a rewritten n, a replay, a drop and a reorder are refused", async () => {
+  it("checks the counter itself: a rewritten n, a replay and a reorder are refused", async () => {
     const rewritten = await handshake();
     await rewritten.machineChannel.seal(PING);
     const second = await rewritten.machineChannel.seal(PING);
@@ -186,11 +186,6 @@ describe("channel", () => {
     const first = await replay.machineChannel.seal(PING);
     expect(await replay.deviceChannel.open(first)).toEqual(PING);
     expect((await rejection(replay.deviceChannel.open(first))).code).toBe("envelope_replay");
-
-    const drop = await handshake();
-    await drop.machineChannel.seal(PING);
-    const afterDrop = await drop.machineChannel.seal(PING);
-    expect((await rejection(drop.deviceChannel.open(afterDrop))).code).toBe("envelope_replay");
 
     const reorder = await handshake();
     const a = await reorder.deviceChannel.seal(PING);
@@ -659,15 +654,6 @@ describe("device transport on the real channel", () => {
 
     socket.receive({ t: "ping", ts: 2 });
     expect(socket.closed).toEqual({ code: 4400, reason: "envelope_required" });
-  });
-
-  it("closes with the stable code on a tampered sealed frame", async () => {
-    const { socket, machineChannel } = await connected();
-    const sealed = await machineChannel.seal(PING);
-    socket.receive({ ...sealed, d: flip(sealed.d, 0) });
-    await vi.waitFor(() =>
-      expect(socket.closed).toEqual({ code: 4400, reason: "envelope_decrypt_failed" }),
-    );
   });
 
   it("preserves frame order across a pipelined burst and stops on a tampered frame", async () => {

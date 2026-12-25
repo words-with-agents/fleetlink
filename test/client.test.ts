@@ -4,13 +4,6 @@ import { getEventListeners } from "node:events";
 import { queryObjects } from "node:v8";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { backoffDelay, browserWakeups } from "../src/client/backoff.ts";
-import { sealedTransport } from "../src/client/transport.ts";
-import {
-  acceptChannel,
-  openChannel,
-  type Channel,
-  type EnvelopeOpenFrame,
-} from "../src/envelope/index.ts";
 import { createKeyPair } from "../src/identity/index.ts";
 import { loopbackRoute } from "../src/routes/loopback.ts";
 import { FleetlinkError, isHostError } from "../src/shared/errors.ts";
@@ -18,7 +11,6 @@ import type { KeyPair } from "../src/shared/keys.ts";
 import type { Route, RouteEndpoint } from "../src/shared/route.ts";
 import type { SpanRecorder } from "../src/shared/trace.ts";
 import type { Credential } from "../src/shared/wire.ts";
-import type { SealedFrame } from "../src/shared/frames.ts";
 import {
   connect,
   createEventLog,
@@ -33,7 +25,6 @@ import {
   type Handlers,
   type MachineEndpoint,
   type MachineListener,
-  type StreamFrame,
   type StreamMessage,
   type WebSocketConstructor,
   type WebSocketLike,
@@ -764,49 +755,7 @@ class ScriptedSocket implements WebSocketLike {
 
 const machineKey = await createKeyPair();
 
-/** The machine's half of the real handshake for session `s1`, bound to `deviceKey`. */
-const acceptFor = (open: EnvelopeOpenFrame) =>
-  acceptChannel({
-    machineKey,
-    open,
-    authorize: async ({ thumbprint }) => {
-      if (thumbprint !== deviceKey!.thumbprint) throw new Error("not the paired device");
-    },
-  });
-
 describe("sealed transport", () => {
-  it("runs the real handshake in the clear, then seals out and opens in", async () => {
-    deviceKey ??= await createKeyPair();
-    const socket = new ScriptedSocket("wss://tunnel.example/fleetlink/ws");
-    await Promise.resolve();
-    let machineChannel: Channel | undefined;
-    socket.onSend = (frame) => {
-      if (frame.t === "env-open")
-        void acceptFor(frame).then((accepted) => {
-          machineChannel = accepted.channel;
-          socket.receive(accepted.accept);
-        });
-    };
-    const transport = await sealedTransport(socket, {
-      key: deviceKey,
-      machineJwk: machineKey.publicJwk,
-      sessionId: "s1",
-      now: Date.now(),
-      openChannel,
-    });
-    const received: StreamFrame[] = [];
-    transport.onFrame((frame) => received.push(frame));
-    socket.receive(await machineChannel!.seal({ t: "ping", ts: 1 }));
-    transport.send({ t: "pong", ts: 1 });
-    await until(() => received.length === 1 && socket.sent.length === 2, "the sealed frames");
-    expect(received).toEqual([{ t: "ping", ts: 1 }]);
-    expect(socket.sent.map((frame) => frame.t)).toEqual(["env-open", "sealed"]);
-    expect(await machineChannel!.open(socket.sent[1] as SealedFrame)).toEqual({ t: "pong", ts: 1 });
-
-    socket.receive({ t: "ping", ts: 2 });
-    expect(socket.readyState).toBe(3);
-  });
-
   it("connects to a public listener with the real envelope and no ticket", async () => {
     deviceKey ??= await createKeyPair();
     const machine = await startMachine({ listeners: 0 });

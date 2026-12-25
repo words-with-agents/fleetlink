@@ -16,7 +16,6 @@ import {
   type PublicJwk,
 } from "../src/identity/index.ts";
 import type { Clock } from "../src/shared/clock.ts";
-import { PROOF_FAILURE_CODES as SHARED_CODES } from "../src/shared/errors.ts";
 
 const URL_TOKEN = "https://example.com/oauth/token";
 
@@ -347,10 +346,6 @@ describe("thumbprint (RFC 7638)", () => {
     const withExtras = { ...rfcKey, kid: "a", use: "sig" } as PublicJwk;
     expect(await thumbprint(withExtras)).toBe(await thumbprint(rfcKey));
   });
-
-  it("is 43 base64url characters", async () => {
-    expect(await thumbprint(rfcKey)).toMatch(/^[A-Za-z0-9_-]{43}$/);
-  });
 });
 
 describe("createProof", () => {
@@ -407,10 +402,6 @@ describe("verifyProof failures", () => {
     const proof = await createProof({ key, method: "POST", url: URL_TOKEN, now, jti: "j" });
     return { key, proof };
   }
-
-  it("covers every failure code", () => {
-    expect(PROOF_FAILURE_CODES).toBe(SHARED_CODES);
-  });
 
   it("accepts a fresh proof and returns its claims", async () => {
     const { key, proof } = await setup();

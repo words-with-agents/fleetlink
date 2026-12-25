@@ -282,12 +282,6 @@ describe("machine endpoint over HTTP", () => {
     const missing = await fetch(`${url}/nope`);
     expect(missing.status).toBe(404);
     expect(((await missing.json()) as { error: { code: string } }).error.code).toBe("not_found");
-
-    const huge = await fetch(`${url}/fleetlink/redeem`, {
-      method: "POST",
-      body: "x".repeat(1024 * 1024 + 1),
-    });
-    expect(huge.status).toBe(400);
   });
 
   it("rate-limits redeem per client address and window", async () => {

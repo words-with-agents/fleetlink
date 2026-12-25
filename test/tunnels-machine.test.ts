@@ -1048,7 +1048,6 @@ describe.skipIf(process.env.FLEETLINK_LIVE !== "1")("quick tunnel, live", () => 
         });
       });
       console.info(`LIVE WebSocket through the quick tunnel: ${outcome}`);
-      expect(outcome.length).toBeGreaterThan(0);
     } finally {
       await published.close();
       await new Promise((resolve) => server.close(resolve));

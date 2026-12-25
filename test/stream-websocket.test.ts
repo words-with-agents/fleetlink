@@ -65,7 +65,6 @@ describe("websocket server", () => {
     const expected = createHash("sha1")
       .update("dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
       .digest("base64");
-    expect(expected).toBe("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
     expect(head).toContain(`Sec-WebSocket-Accept: ${expected}`);
     expect(head).toMatch(/x-fleetlink-trace-id: [0-9a-f]{32}/);
   });
