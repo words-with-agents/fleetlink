@@ -3,6 +3,8 @@ import type { ProbeResult, Route, RouteEndpoint } from "../shared/route.ts";
 import type { SpanRecorder, TraceContext } from "../shared/trace.ts";
 import { newTrace, startSpan } from "../trace/index.ts";
 
+const PREFERENCE_GRACE_MS = 150;
+
 export interface ResolveRouteOptions {
   readonly routes: readonly Route[];
   /** Route ids, most preferred first. Endpoints of routes not listed come after, in their own order. */
@@ -23,8 +25,9 @@ export interface ResolvedRoute {
 }
 
 /**
- * Probes endpoints in preference order, all at once, and returns the most preferred one that
- * answered. Rejects with `no_route`, carrying each probe's code in its message, when none did.
+ * Probes all endpoints at once. Once a probe matches the expected machine, a more preferred
+ * endpoint has another 150 ms to answer. Without an expected thumbprint, wait in order.
+ * Rejects with `no_route`, carrying each probe's code in its message, when none did.
  */
 export async function resolveRoute(
   endpoints: readonly RouteEndpoint[],
@@ -42,7 +45,9 @@ export async function resolveRoute(
   const parent = options.parentTrace ?? newTrace();
   const pending = new Set<AbortController>();
 
-  const probes = ordered.map(async (endpoint) => {
+  let best = ordered.length;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const probes = ordered.map(async (endpoint, index) => {
     const route = options.routes.find((candidate) => candidate.id === endpoint.route);
     if (!route) {
       return {
@@ -73,13 +78,21 @@ export async function resolveRoute(
     });
     pending.delete(controller);
     span.end(result.ok ? "ok" : result.code);
+    if (result.ok && options.machineThumbprint && index < best) {
+      best = index;
+      // A better answer during the grace period wins without restarting the wait.
+      if (index > 0)
+        timer ??= setTimeout(() => fallback.resolve(probes[best]!), PREFERENCE_GRACE_MS);
+    }
     return { route, endpoint, result };
   });
 
+  const fallback = Promise.withResolvers<Awaited<(typeof probes)[number]>>();
   const failures: string[] = [];
   for (const probe of probes) {
-    const { route, endpoint, result } = await probe;
+    const { route, endpoint, result } = await Promise.race([probe, fallback.promise]);
     if (route && result.ok) {
+      clearTimeout(timer);
       // A slower route can still be waiting for a network prompt or its timeout.
       for (const controller of pending) controller.abort();
       return { route, endpoint, latencyMs: result.latencyMs };

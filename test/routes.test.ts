@@ -266,6 +266,40 @@ describe("resolveRoute", () => {
     expect(result.latencyMs).toBeGreaterThanOrEqual(30);
   });
 
+  it("gives a verified fallback one grace period for all preferred routes", async () => {
+    vi.useFakeTimers();
+    try {
+      const chosen = vi.fn();
+      const pending = resolveRoute([endpoint("a", "a"), endpoint("b", "b"), endpoint("c", "c")], {
+        routes,
+        machineThumbprint: THUMBPRINT,
+        fetch: fakeFetch({ a: "hang", b: { delayMs: 100 }, c: "ok" }),
+      }).then(chosen);
+      await vi.advanceTimersByTimeAsync(149);
+      expect(chosen).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(chosen).toHaveBeenCalledWith(expect.objectContaining({ route: routes[1] }));
+      await pending;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the full probe deadline until a route verifies the machine", async () => {
+    vi.useFakeTimers();
+    try {
+      const pending = resolveRoute([endpoint("a", "a"), endpoint("b", "b")], {
+        routes,
+        machineThumbprint: THUMBPRINT,
+        fetch: fakeFetch({ a: { delayMs: 2400 }, b: 503 }),
+      });
+      await vi.advanceTimersByTimeAsync(2400);
+      await expect(pending).resolves.toMatchObject({ route: routes[0] });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("falls to the next preference when the first fails", async () => {
     const result = await resolveRoute([endpoint("a", "a"), endpoint("b", "b")], {
       routes,
