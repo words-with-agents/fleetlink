@@ -455,8 +455,9 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
     const now = clock.now();
     if (now - session.lastHeard >= 2 * session.heartbeatMs)
       return drop(session, new FleetlinkError("timeout", "The machine stopped answering."));
-    session.transport.send({ t: "ping", ts: now });
+    // A socket may close synchronously during send, so release must already see this timer.
     session.heartbeat = clock.setTimeout(() => heartbeat(session), session.heartbeatMs);
+    session.transport.send({ t: "ping", ts: now });
   };
 
   /** Ends a live socket. The socket's own `close` event may come much later on a dead network. */
@@ -716,7 +717,6 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
     // An open socket may be dead after a sleep; it gets one ping and a short deadline.
     const session = live;
     if (status.state !== "open" || !session || session.probe !== undefined) return;
-    session.transport.send({ t: "ping", ts: clock.now() });
     session.probe = clock.setTimeout(
       () =>
         drop(
@@ -728,6 +728,7 @@ export function createConnection(options: ConnectOptions, deps: ConnectionDeps):
         ),
       WAKE_PROBE_TIMEOUT_MS,
     );
+    session.transport.send({ t: "ping", ts: clock.now() });
   };
   const stopWakeups = (options.wakeups ?? browserWakeups)(wake);
 

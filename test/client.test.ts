@@ -845,9 +845,10 @@ describe("sealed transport", () => {
     connection.close();
   });
 
-  it("drops and retries when the socket closes synchronously while goLive flushes queued work", async () => {
+  async function scriptedConnection(closeOn: "first request" | "ping" | "never") {
     deviceKey ??= await createKeyPair();
     const clock = countingClock();
+    const wakeups = manualWakeups();
     const endpoints: RouteEndpoint[] = [
       {
         route: "primary",
@@ -873,8 +874,10 @@ describe("sealed transport", () => {
         });
       });
       sock.onSend = (frame) => {
-        if (attempt === 1 && frame.t === "req") {
-          // Simulates a socket closing synchronously as goLive flushes queued requests.
+        if (frame.t === "ping") {
+          if (closeOn === "ping") sock.close(1006, "dropped");
+          else sock.receive({ t: "pong", ts: frame.ts });
+        } else if (closeOn === "first request" && attempt === 1 && frame.t === "req") {
           sock.close(1006, "dropped");
         } else if (frame.t === "req") {
           sock.receive({
@@ -910,12 +913,54 @@ describe("sealed transport", () => {
       routes: [routeNamed("primary")],
       clock,
       WebSocket: Socket,
-      wakeups: () => () => {},
+      wakeups: wakeups.source,
       random: () => 0,
       fetch: fakeFetch,
     });
     connections.push(connection);
 
+    return { connection, clock, wakeups, openedSockets };
+  }
+
+  it.each(["wake", "heartbeat"])(
+    "clears the %s timer if sending a ping closes the socket",
+    async (trigger) => {
+      const { connection, clock, wakeups, openedSockets } = await scriptedConnection("ping");
+      await until(() => connection.state === "open");
+      const seen: number[] = [];
+      connection.subscribe("topic", (message) => {
+        if (message.kind === "event") seen.push(message.seq);
+      });
+      for (let seq = 1; seq <= 5; seq++) {
+        await tick();
+        const socket = openedSockets.at(-1)!;
+        const event = { t: "event", topic: "topic", seq, data: seq, at: 1 } as const;
+        socket.receive(event);
+        socket.receive(event);
+        if (trigger === "wake") wakeups.wake();
+        else clock.advance(10_000);
+        expect(connection.state).toBe("backoff");
+        expect(clock.pending()).toBe(1);
+        wakeups.wake();
+        await until(() => connection.state === "open");
+      }
+      connection.close();
+      expect(clock.pending()).toBe(0);
+      expect(seen).toEqual([1, 2, 3, 4, 5]);
+    },
+  );
+
+  it("keeps the socket open when a wake ping gets an immediate pong", async () => {
+    const { connection, clock, wakeups, openedSockets } = await scriptedConnection("never");
+    await until(() => connection.state === "open");
+    wakeups.wake();
+    clock.advance(3_001);
+    expect(connection.state).toBe("open");
+    expect(openedSockets).toHaveLength(1);
+  });
+
+  it("drops and retries when the socket closes synchronously while goLive flushes queued work", async () => {
+    const { connection, clock, openedSockets } = await scriptedConnection("first request");
     const queued = connection.request("echo", "first");
     queued.catch(() => {});
     await until(() => openedSockets[0]?.readyState === 3, "first socket closed during goLive");
