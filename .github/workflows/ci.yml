@@ -38,6 +38,7 @@ jobs:
         run: pnpm build
       # The release packs this build instead of building again.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: inputs.ref != ''
         with:
           name: dist
           path: dist
