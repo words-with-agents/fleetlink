@@ -48,12 +48,8 @@ jobs:
       # Includes test/package.test.ts: the packed package names no program built on it, and every export loads.
       - name: Test
         run: pnpm test
-      # A real endpoint and client over loopback: cuts, a restart, replays, a hang, a trace, CORS, revocation.
-      - name: End to end over loopback
-        run: pnpm e2e --route=loopback
-      # The same run through a recording proxy in Cloudflare's place: it must read no app data or secret.
-      - name: End to end through a third party
-        run: pnpm e2e --route=third-party
+      - name: End to end over loopback and through a third party
+        run: printf '%s\n' --route=loopback --route=third-party | xargs -n 1 -P 2 pnpm e2e
       # The suite also runs on Node 22.20, the oldest Node the package supports.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
