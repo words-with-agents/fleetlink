@@ -147,7 +147,9 @@ The machine pings every `heartbeatMs` (15 s); silence for twice that means the s
 | `unsubscribe` | `{ topic }`                | `{ topic }`             | no more frames for the topic                                                        |
 | `trace.get`   | `{ traceId }`              | `{ spans: Span[] }`     | only a trace this session's own `req` started; any other returns no spans           |
 
-`mode` is `gap` when `from` is older than the log holds, or `from` is above 0 and `epoch` is missing or differs from the current `hello.epoch`. Each topic keeps 1000 events.
+`mode` is `gap` when `from` is older than the log holds, or `from` is above 0 and `epoch` is missing or differs from the current `hello.epoch`. The log keeps up to 1000 events per topic (`capacity`) for subscribed topics and the 32 most recently used topics without subscribers (`maxIdleTopics`). Set `maxIdleTopics` to 0 to disable idle replay.
+
+Eviction clears the buffer but preserves `head`. Until the next append, `oldest` is `head + 1`. A cursor behind that head gets a `gap` and a snapshot even if the topic never reached capacity. If the snapshot itself needs events that are no longer available, the subscription fails with `handler_error`.
 
 ### Close codes
 
@@ -245,7 +247,8 @@ A host handler refuses with a code of its own by throwing `new FleetlinkError("h
 | Heartbeat                 | 15 s                                  |
 | Envelope handshake        | 10 s                                  |
 | Redeem limit              | 10 per 60 s                           |
-| Events kept per topic     | 1000                                  |
+| Replay capacity per topic | 1000                                  |
+| Idle replay buffers       | 32                                    |
 | Largest frame             | 1 MiB                                 |
 | Managed tunnels per owner | 3                                     |
 | Reconnect backoff         | 500 ms doubling to 30 s, jitter 0.2   |

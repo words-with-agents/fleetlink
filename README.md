@@ -152,7 +152,7 @@ Chrome may prompt on public-to-private requests. Import `networkPermission` from
 
 ## Security model
 
-- **Replay and tracing:** Logs retain `1000` events/topic by default. Reconnects replay after a cursor (sequence and log epoch). Successful subscriptions get `gap` then snapshot for out-of-range sequences or positive sequences with missing/mismatched epochs. Traces propagate without a recorder. Pass handler traces to `log.append` to link hops.
+- **Replay and tracing:** By default, subscribed topics and 32 recently used idle topics (`maxIdleTopics`) retain up to 1000 events each. Reconnects replay after the cursor. Out-of-range sequences or positive sequences with missing/mismatched epochs trigger `gap` then snapshot. Traces propagate without a recorder. Pass handler traces to `log.append` to link hops.
 - **Keys and revocation:** Devices reject machine thumbprint mismatches. New keys are non-extractable unless `extractable: true` or imported as private JWK. Private sockets spend a one-use ticket via token and key-bound DPoP proof. Session revocation closes sockets with `session_revoked`, and revoking a grant revokes its sessions.
 - **Envelopes and logs:** Public listeners expose no tickets. Public redemption seals grants and proofs to the machine key and seals replies. Signed ephemeral ECDH derives AES-256-GCM keys (HKDF-SHA256) with per-direction counters. Altered, replayed or reordered frames close connections, and dropped frames surface on the next frame. Keep secrets out of logs, span attributes (preserved) and host errors (sent unchanged).
 
