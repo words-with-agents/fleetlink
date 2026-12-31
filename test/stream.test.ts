@@ -130,6 +130,15 @@ describe("createEventLog", () => {
     expect(() => createEventLog({ maxIdleTopics: 1.5 })).toThrow(RangeError);
   });
 
+  it("keeps the 32 most recently used idle buffers by default", () => {
+    const log = createEventLog();
+    for (let i = 0; i < 32; i++) log.append(String(i), i);
+    expect(log.read("0", 0).kind).toBe("events");
+    log.append("32", 32);
+    expect(log.read("1", 0)).toEqual({ kind: "gap", oldest: 2, head: 1 });
+    expect(log.read("0", 0).kind).toBe("events");
+  });
+
   it("evicts replay buffers for old idle topics while preserving head, gap detection, and wrap-around", () => {
     const log = createEventLog({ capacity: 3, maxIdleTopics: 2 });
     log.append("t1", "a1");
