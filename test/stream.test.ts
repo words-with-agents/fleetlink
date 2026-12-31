@@ -746,6 +746,24 @@ describe("machine endpoint sockets", () => {
     },
   );
 
+  it("rejects a snapshot missing evicted events but fills a replayable snapshot", async () => {
+    const log = createEventLog({ maxIdleTopics: 1 });
+    log.append("t", "one");
+    log.append("other", null);
+    let seq = 0;
+    const { client: open } = await start({ log, snapshot: () => ({ data: "state", seq }) });
+    const client = await open();
+    client.request("1", "subscribe", { topic: "t", from: 0 });
+    expect((await client.response("1")).error).toMatchObject({ code: "handler_error" });
+
+    seq = 1;
+    log.append("t", "two");
+    client.request("2", "subscribe", { topic: "t" });
+    await client.response("2");
+    expect(await client.next()).toMatchObject({ t: "snapshot", seq: 1 });
+    expect(await client.next()).toMatchObject({ t: "event", seq: 2 });
+  });
+
   it("follows a slow snapshot with exactly the events appended while it ran", async () => {
     const log = createEventLog();
     let release: (() => void) | undefined;

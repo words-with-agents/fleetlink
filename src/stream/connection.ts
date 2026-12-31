@@ -30,7 +30,7 @@ import type { ActiveSpan, Span, SpanRecorder } from "../shared/trace.ts";
 import { machineDeadlineMs } from "../shared/wire.ts";
 import { acceptChannel, type Channel } from "../envelope/index.ts";
 import type { AuthenticatedSession, PairingAuthority } from "../pairing/index.ts";
-import type { EventLog, LoggedEvent, ReadResult } from "./log.ts";
+import type { EventLog, LoggedEvent } from "./log.ts";
 import { formatTraceparent, parseTraceparent, startSpan } from "../trace/index.ts";
 import type { Action, Handlers, RequestContext, ScopesFor, SnapshotSource } from "./types.ts";
 
@@ -310,14 +310,14 @@ export function openConnection(
     context.signal.addEventListener("abort", subscription.stop, { once: true });
     try {
       const frames: StreamFrame[] = [];
-      let replay: ReadResult | undefined;
+      let replay: readonly LoggedEvent[] = [];
       let mode: SubscribeResult["mode"] = "snapshot";
       if (from !== undefined) {
         // A cursor from another log, or one that cannot say which, may skip or repeat events.
         const sameEpoch = from === 0 || params.epoch === log.epoch;
         const read = sameEpoch ? log.read(topic, from) : null;
         if (read?.kind === "events") {
-          replay = read;
+          replay = read.events;
           mode = "replay";
           subscription.lastSent = from;
         } else {
@@ -340,6 +340,13 @@ export function openConnection(
         if (snapshot === undefined)
           throw new FleetlinkError("not_found", `There is no topic ${JSON.stringify(topic)}.`);
         const seq = snapshot.seq ?? headBefore;
+        // The listener buffers appends during the snapshot, but earlier events need replay.
+        if (seq < headBefore) {
+          const fill = log.read(topic, seq);
+          if (fill.kind === "gap")
+            throw new FleetlinkError("handler_error", "Snapshot predates available replay events.");
+          replay = fill.events;
+        }
         subscription.lastSent = seq;
         frames.push({
           t: "snapshot",
@@ -355,11 +362,7 @@ export function openConnection(
         after() {
           if (subscriptions.get(topic) !== subscription) return;
           for (const frame of frames) send(frame);
-          // A new append can evict the promised replay before the response goes out.
-          // Only a snapshot needs a fresh read to fill in events after its own seq.
-          const fill = replay ?? log.read(topic, subscription.lastSent);
-          if (fill.kind === "events")
-            for (const event of fill.events) deliver(topic, subscription, event);
+          for (const event of replay) deliver(topic, subscription, event);
           for (const event of subscription.buffer.splice(0)) deliver(topic, subscription, event);
           subscription.live = true;
         },
