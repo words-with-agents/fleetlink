@@ -25,6 +25,8 @@ export type ReadResult =
 export interface EventLogOptions {
   /** Events kept per topic. Default `DEFAULTS.logCapacity` (1000). */
   readonly capacity?: number;
+  /** Idle topics (no subscribers) whose replay events stay in memory. Default `DEFAULTS.logIdleTopics` (32). */
+  readonly maxIdleTopics?: number;
   readonly clock?: Clock;
 }
 
@@ -44,7 +46,9 @@ export interface EventLog {
 
 interface Topic {
   head: number;
-  /** Sequence numbers start at 1, so the first event occupies index 0. */
+  /** Sequence just before `events[0]`, reset to `head` when idle events are evicted. */
+  base: number;
+  /** Sequence numbers start at `base + 1`, so `seq` occupies `(seq - 1 - base) % capacity`. */
   events: LoggedEvent[];
   notifying: boolean;
   pending: LoggedEvent[] | undefined;
@@ -56,18 +60,47 @@ export function createEventLog(options: EventLogOptions = {}): EventLog {
   const capacity = options.capacity ?? DEFAULTS.logCapacity;
   if (!Number.isSafeInteger(capacity) || capacity < 1)
     throw new RangeError("fleetlink: capacity must be a positive integer.");
+  const maxIdleTopics = options.maxIdleTopics ?? DEFAULTS.logIdleTopics;
+  if (!Number.isSafeInteger(maxIdleTopics) || maxIdleTopics < 0)
+    throw new RangeError("fleetlink: maxIdleTopics must be a non-negative integer.");
   const clock = options.clock ?? systemClock;
   const topics = new Map<string, Topic>();
+  /** Topics with no listeners and buffered events, oldest idle first. */
+  const idle = new Set<string>();
 
   const topicOf = (name: string): Topic => {
     let topic = topics.get(name);
     if (!topic) {
-      topic = { head: 0, events: [], notifying: false, pending: undefined, listeners: new Map() };
+      topic = {
+        head: 0,
+        base: 0,
+        events: [],
+        notifying: false,
+        pending: undefined,
+        listeners: new Map(),
+      };
       topics.set(name, topic);
     }
     return topic;
   };
   const oldestOf = (topic: Topic | undefined) => (topic ? topic.head - topic.events.length + 1 : 1);
+  const evictIdle = () => {
+    while (idle.size > maxIdleTopics) {
+      const oldest = idle.values().next().value;
+      if (oldest === undefined) break;
+      idle.delete(oldest);
+      const topic = topics.get(oldest);
+      if (!topic || topic.listeners.size > 0) continue;
+      topic.events = [];
+      topic.base = topic.head;
+    }
+  };
+  const touchIdle = (name: string, topic: Topic) => {
+    if (topic.listeners.size > 0 || topic.events.length === 0) return;
+    idle.delete(name);
+    idle.add(name);
+    evictIdle();
+  };
 
   return {
     epoch: randomToken(16),
@@ -81,8 +114,15 @@ export function createEventLog(options: EventLogOptions = {}): EventLog {
         trace: appendOptions?.trace ? formatTraceparent(appendOptions.trace) : null,
       };
       topic.head = event.seq;
-      topic.events[(event.seq - 1) % capacity] = event;
-      if (!topic.listeners.size) return event;
+      if (topic.listeners.size === 0 && maxIdleTopics === 0) {
+        topic.base = event.seq;
+        return event;
+      }
+      topic.events[(event.seq - 1 - topic.base) % capacity] = event;
+      if (!topic.listeners.size) {
+        touchIdle(name, topic);
+        return event;
+      }
       // A listener can append again before the others have seen this event.
       if (topic.notifying) {
         (topic.pending ??= []).push(event);
@@ -123,8 +163,12 @@ export function createEventLog(options: EventLogOptions = {}): EventLog {
       // A cursor right before the oldest held event still has nothing missing.
       if (!Number.isSafeInteger(after) || after < oldest - 1 || after > head)
         return { kind: "gap", oldest, head };
-      if (!topic || after === head) return { kind: "events", events: [] };
-      const start = after % capacity;
+      if (!topic || after === head) {
+        if (topic && idle.delete(name)) idle.add(name);
+        return { kind: "events", events: [] };
+      }
+      if (idle.delete(name)) idle.add(name);
+      const start = (after - topic.base) % capacity;
       const end = start + (head - after);
       const events = topic.events.slice(start, end);
       return {
@@ -134,12 +178,18 @@ export function createEventLog(options: EventLogOptions = {}): EventLog {
     },
     subscribe(name, listener) {
       const topic = topicOf(name);
+      idle.delete(name);
       const joined = topic.listeners.get(listener) ?? { after: topic.head };
       topic.listeners.set(listener, joined);
       return () => {
         if (topic.listeners.get(listener) !== joined) return;
         topic.listeners.delete(listener);
-        if (topic.head === 0 && topic.listeners.size === 0) topics.delete(name);
+        if (topic.head === 0 && topic.listeners.size === 0) {
+          topics.delete(name);
+          idle.delete(name);
+        } else if (topic.listeners.size === 0 && topic.events.length > 0) {
+          touchIdle(name, topic);
+        }
       };
     },
   };

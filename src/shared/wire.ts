@@ -169,6 +169,8 @@ export const DEFAULTS = {
   redeemLimit: { max: 10, windowMs: 60_000 },
   /** Events each topic keeps for replay. */
   logCapacity: 1_000,
+  /** Idle topics (no subscribers) whose replay events stay in memory. */
+  logIdleTopics: 32,
   maxFrameBytes: 1024 * 1024,
 } as const;
 

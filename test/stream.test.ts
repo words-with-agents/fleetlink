@@ -126,6 +126,158 @@ describe("createEventLog", () => {
     log.append("t", null);
     expect(seen).toEqual([1]);
     expect(() => createEventLog({ capacity: 0 })).toThrow(RangeError);
+    expect(() => createEventLog({ maxIdleTopics: -1 })).toThrow(RangeError);
+    expect(() => createEventLog({ maxIdleTopics: 1.5 })).toThrow(RangeError);
+  });
+
+  it("evicts replay buffers for old idle topics while preserving head, gap detection, and wrap-around", () => {
+    const log = createEventLog({ capacity: 3, maxIdleTopics: 2 });
+    log.append("t1", "a1");
+    log.append("t1", "a2");
+    log.append("t2", "b1");
+    log.append("t3", "c1");
+
+    expect(log.head("t1")).toBe(2);
+    expect(log.oldest("t1")).toBe(3);
+    expect(log.read("t1", 0)).toEqual({ kind: "gap", oldest: 3, head: 2 });
+    expect(log.read("t1", 1)).toEqual({ kind: "gap", oldest: 3, head: 2 });
+    expect(log.read("t1", 2)).toEqual({ kind: "events", events: [] });
+    expect(log.read("t2", 0)).toMatchObject({ kind: "events", events: [{ seq: 1, data: "b1" }] });
+    expect(log.read("t3", 0)).toMatchObject({ kind: "events", events: [{ seq: 1, data: "c1" }] });
+
+    // Resuming an evicted topic keeps numbering monotonically and wraps cleanly past capacity.
+    for (let i = 3; i <= 7; i++) log.append("t1", `a${i}`);
+    expect(log.head("t1")).toBe(7);
+    expect(log.oldest("t1")).toBe(5);
+    expect(log.read("t1", 3)).toEqual({ kind: "gap", oldest: 5, head: 7 });
+    const replay = log.read("t1", 4);
+    expect(replay.kind === "events" && replay.events.map((e) => [e.seq, e.data])).toEqual([
+      [5, "a5"],
+      [6, "a6"],
+      [7, "a7"],
+    ]);
+  });
+
+  it("never evicts subscribed topics and releases them once the last subscriber leaves", () => {
+    const log = createEventLog({ capacity: 4, maxIdleTopics: 1 });
+    const stop = log.subscribe("active", () => {});
+    log.append("active", "m1");
+    log.append("active", "m2");
+    log.append("idle1", "x1");
+    log.append("idle2", "y1");
+
+    expect(log.oldest("active")).toBe(1);
+    expect(log.read("active", 0)).toMatchObject({
+      kind: "events",
+      events: [{ seq: 1 }, { seq: 2 }],
+    });
+    expect(log.read("idle1", 0)).toEqual({ kind: "gap", oldest: 2, head: 1 });
+
+    stop();
+    log.append("idle3", "z1");
+    expect(log.head("active")).toBe(2);
+    expect(log.oldest("active")).toBe(3);
+    expect(log.read("active", 0)).toEqual({ kind: "gap", oldest: 3, head: 2 });
+  });
+
+  it("supports maxIdleTopics: 0 without breaking live subscribers", () => {
+    const log = createEventLog({ capacity: 4, maxIdleTopics: 0 });
+    const seen: number[] = [];
+    const stop = log.subscribe("live", (event) => seen.push(event.seq));
+    log.append("live", "a");
+    log.append("live", "b");
+    expect(log.read("live", 0)).toMatchObject({
+      kind: "events",
+      events: [{ seq: 1 }, { seq: 2 }],
+    });
+    stop();
+    expect(log.head("live")).toBe(2);
+    expect(log.oldest("live")).toBe(3);
+    expect(log.read("live", 1)).toEqual({ kind: "gap", oldest: 3, head: 2 });
+    log.append("live", "c");
+    expect(log.head("live")).toBe(3);
+    expect(log.oldest("live")).toBe(4);
+    expect(seen).toEqual([1, 2]);
+  });
+
+  it("preserves cursor and delivery invariants across randomized idle evictions", () => {
+    const capacity = 5;
+    const maxIdleTopics = 4;
+    const log = createEventLog({ capacity, maxIdleTopics });
+    const oracle = new Map<string, number[]>();
+    const active = new Map<
+      string,
+      Array<{ stop: () => void; expectedNext: number; received: number[] }>
+    >();
+
+    let state = 0x1234_5678;
+    const nextInt = (max: number) => {
+      state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+      return state % max;
+    };
+
+    const topicCount = 40;
+    for (let step = 0; step < 25_000; step++) {
+      const topic = `t${nextInt(topicCount)}`;
+      const op = nextInt(10);
+      const history = oracle.get(topic) ?? [];
+
+      if (op < 4) {
+        const value = step;
+        const appended = log.append(topic, value);
+        history.push(value);
+        oracle.set(topic, history);
+        expect(appended.seq).toBe(history.length);
+        for (const sub of active.get(topic) ?? []) {
+          expect(sub.received.at(-1)).toBe(appended.seq);
+          expect(sub.expectedNext).toBe(appended.seq + 1);
+        }
+      } else if (op < 6) {
+        const subs = active.get(topic) ?? [];
+        const entry = {
+          stop: () => {},
+          expectedNext: history.length + 1,
+          received: [] as number[],
+        };
+        entry.stop = log.subscribe(topic, (event) => {
+          expect(event.seq).toBe(entry.expectedNext);
+          entry.expectedNext += 1;
+          entry.received.push(event.seq);
+        });
+        subs.push(entry);
+        active.set(topic, subs);
+      } else if (op < 8) {
+        const subs = active.get(topic);
+        if (subs && subs.length > 0) {
+          const idx = nextInt(subs.length);
+          const [removed] = subs.splice(idx, 1);
+          removed!.stop();
+        }
+      } else {
+        const head = log.head(topic);
+        const oldest = log.oldest(topic);
+        expect(head).toBe(history.length);
+        expect(oldest).toBeGreaterThanOrEqual(1);
+        expect(oldest).toBeLessThanOrEqual(head + 1);
+        const after = nextInt(head + 3) - 1;
+        const res = log.read(topic, after);
+        if (after < oldest - 1 || after > head) {
+          expect(res).toEqual({ kind: "gap", oldest, head });
+        } else {
+          expect(res.kind).toBe("events");
+          if (res.kind === "events") {
+            expect(res.events.map((e) => e.seq)).toEqual(
+              Array.from({ length: head - after }, (_, i) => after + 1 + i),
+            );
+            expect(res.events.map((e) => e.data)).toEqual(history.slice(after, head));
+          }
+        }
+      }
+    }
+
+    for (const subs of active.values()) {
+      for (const sub of subs) sub.stop();
+    }
   });
 });
 
