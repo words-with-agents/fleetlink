@@ -46,6 +46,8 @@ export interface ConnectionDeps {
   /** The endpoints the machine publishes now, for `hello`. */
   readonly endpoints: () => readonly RouteEndpoint[];
   readonly handshakeTimeoutMs: number;
+  /** Whether this session was revoked while the endpoint ran. */
+  readonly revoked: (sessionId: string) => boolean;
   /** Refuses an envelope nonce seen before. */
   readonly freshNonce: (input: { thumbprint: string; nonce: string; iat: number }) => boolean;
   readonly traces: TraceOwners;
@@ -511,8 +513,17 @@ export function openConnection(
     if (!closed) heartbeat = clock.setTimeout(tick, deps.heartbeatMs);
   };
 
+  const refuse = (code: number, error: unknown, fallback: ErrorCode) => {
+    const failure = fleetlinkError(error, fallback);
+    connectSpan.end(failure.code);
+    connection.close(code, failure.code);
+  };
+
   const admit = (admitted: AuthenticatedSession) => {
     if (closed) return;
+    // A revoke may land after the session was checked, before this socket had one to be closed by.
+    if (deps.revoked(admitted.sessionId))
+      return refuse(CLOSE_CODES.revoked, null, "session_revoked");
     session = admitted;
     clock.clearTimeout(handshakeTimer);
     connectSpan.annotate({ session: admitted.sessionId });
@@ -537,12 +548,6 @@ export function openConnection(
     const left = session.expiresAt - clock.now();
     if (left <= 0) return connection.close(CLOSE_CODES.revoked, "session_invalid");
     expiryTimer = clock.setTimeout(watchExpiry, Math.min(left, MAX_TIMER_MS));
-  };
-
-  const refuse = (code: number, error: unknown, fallback: ErrorCode) => {
-    const failure = fleetlinkError(error, fallback);
-    connectSpan.end(failure.code);
-    connection.close(code, failure.code);
   };
 
   const acceptEnvelope = async (open: EnvelopeOpenFrame) => {
