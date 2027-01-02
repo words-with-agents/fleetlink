@@ -154,6 +154,8 @@ export interface PairingAuthority {
    * Revokes a grant or session by id. Resolves false when neither exists. Revoking a grant that was
    * already redeemed also revokes the session it opened, which closes that session's sockets: the
    * safer reading of "take back this pairing". Listeners hear each revocation before it resolves.
+   * When the store fails to save, listeners still hear it and then it rejects: what is open closes,
+   * and calling it again saves the revocation.
    */
   revoke(id: string): Promise<boolean>;
   /** The machine endpoint listens here to close a revoked session's sockets. */

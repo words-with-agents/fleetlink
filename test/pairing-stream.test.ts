@@ -11,7 +11,7 @@ import {
   redeemPairing,
 } from "../src/pairing/index.ts";
 import { loopbackRoute } from "../src/routes/index.ts";
-import { createEventLog, createMachineEndpoint } from "../src/stream/index.ts";
+import { connect, createEventLog, createMachineEndpoint } from "../src/stream/index.ts";
 
 it("pairs, gets a ticket, opens a socket, and loses it when its grant is revoked", async () => {
   const authority = await createPairingAuthority({
@@ -93,3 +93,60 @@ it("pairs, gets a ticket, opens a socket, and loses it when its grant is revoked
     await endpoint.close();
   }
 });
+
+it.each(["session", "link"])(
+  "closes the socket when revoking its %s and the store fails to save",
+  async (what) => {
+    const memory = memoryPairingStore();
+    const authority = await createPairingAuthority({
+      machineKey: await createKeyPair(),
+      store: {
+        ...memory,
+        // As a file store on a full disk: the change is made in memory and the write rejects.
+        async revoke(id, now) {
+          const kind = await memory.revoke(id, now);
+          if (kind === "session") throw new Error("disk full");
+          return kind;
+        },
+      },
+    });
+    const endpoint = createMachineEndpoint({
+      pairing: authority,
+      log: createEventLog(),
+      snapshot: () => undefined,
+      handlers: {},
+      scopesFor: () => [],
+    });
+    const listener = await endpoint.listen();
+    const routes = [loopbackRoute()];
+    const published = await routes[0]!.publish!(listener.origin);
+    const grant = await authority.createGrant({ scopes: ["read"] });
+    const key = await createKeyPair();
+    const credential = await redeemPairing({
+      target: {
+        v: 1,
+        endpoints: [published.endpoint],
+        machineThumbprint: authority.machineThumbprint,
+        secret: grant.secret,
+      },
+      key,
+      routes,
+    });
+    const connection = connect({ credential, key, routes });
+    try {
+      await new Promise<void>((resolve) =>
+        connection.onState(({ state }) => state === "open" && resolve()),
+      );
+      const blocked = new Promise<string | undefined>((resolve) => {
+        setTimeout(() => resolve("still open"), 2000);
+        connection.onState(({ state, error }) => state === "blocked" && resolve(error?.code));
+      });
+      const id = what === "link" ? grant.id : credential.sessionId;
+      await expect(authority.revoke(id)).rejects.toThrow("disk full");
+      expect(await blocked).toBe("session_revoked");
+    } finally {
+      connection.close();
+      await endpoint.close();
+    }
+  },
+);
