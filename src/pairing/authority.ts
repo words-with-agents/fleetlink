@@ -278,20 +278,37 @@ export async function createPairingAuthority(
       const now = clock.now();
       let failure: { readonly error: unknown } | undefined;
       // A store that cannot save has still been asked to revoke: close what is open, then reject.
-      const write = (target: string) =>
-        store.revoke(target, now).catch((error: unknown) => {
+      const write = async (target: string) => {
+        try {
+          return await store.revoke(target, now);
+        } catch (error) {
           failure ??= { error };
           return undefined;
+        }
+      };
+      const kind = await write(id);
+      if (kind === null) return false;
+      const events: RevokeEvent[] = [];
+      if (kind === "session") {
+        events.push({ id, kind });
+      } else {
+        const { grants, sessions } = await store.list().catch((error: unknown) => {
+          if (!failure) throw error;
+          // With no readable records, still close any socket matching the requested id.
+          events.push({ id, kind: "session" });
+          return { grants: [], sessions: [] };
         });
-      if ((await write(id)) === null) return false;
-      const { grants, sessions } = await store.list();
-      const grant = grants.some((record) => record.id === id);
-      const events: RevokeEvent[] = grant ? [{ id, kind: "grant" }] : [];
-      for (const session of sessions) {
-        if ((grant ? session.grantId : session.id) !== id) continue;
-        // Written again when already marked: an earlier call may have failed before saving.
-        if (grant) await write(session.id);
-        events.push({ id: session.id, kind: "session" });
+        if (kind === "grant" || grants.some((grant) => grant.id === id)) {
+          events.push({ id, kind: "grant" });
+          for (const session of sessions) {
+            if (session.grantId !== id) continue;
+            // An earlier attempt may have marked the session without saving it.
+            await write(session.id);
+            events.push({ id: session.id, kind: "session" });
+          }
+        } else if (sessions.some((session) => session.id === id)) {
+          events.push({ id, kind: "session" });
+        }
       }
       for (const event of events) {
         for (const listener of revokeListeners) {
