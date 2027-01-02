@@ -678,6 +678,51 @@ describe("tickets", () => {
 });
 
 describe("revoke", () => {
+  it("notifies a revoked session even when listing records is unavailable", async () => {
+    const memory = memoryPairingStore();
+    let offline = false;
+    let failWrite = false;
+    const ctx = await setup({
+      ...memory,
+      async revoke(id, now) {
+        const kind = await memory.revoke(id, now);
+        if (failWrite) throw new Error("save failed");
+        return kind;
+      },
+      async list() {
+        if (offline) throw new Error("list unavailable");
+        return memory.list();
+      },
+    });
+    const { session } = await paired(ctx);
+    const heard: RevokeEvent[] = [];
+    ctx.authority.onRevoke((event) => heard.push(event));
+    offline = true;
+    expect(await ctx.authority.revoke(session.sessionId)).toBe(true);
+    expect(heard).toEqual([{ id: session.sessionId, kind: "session" }]);
+    heard.length = 0;
+    failWrite = true;
+    await expect(ctx.authority.revoke(session.sessionId)).rejects.toThrow("save failed");
+    expect(heard).toEqual([{ id: session.sessionId, kind: "session" }]);
+  });
+
+  it("retries saving an already marked session when its grant is revoked again", async () => {
+    const memory = memoryPairingStore();
+    let attempts = 0;
+    const ctx = await setup({
+      ...memory,
+      async revoke(id, now) {
+        const kind = await memory.revoke(id, now);
+        if (kind === "session" && ++attempts === 1) throw new Error("disk full");
+        return kind;
+      },
+    });
+    const { grant } = await paired(ctx);
+    await expect(ctx.authority.revoke(grant.id)).rejects.toThrow("disk full");
+    expect(await ctx.authority.revoke(grant.id)).toBe(true);
+    expect(attempts).toBe(2);
+  });
+
   it("tells listeners about a session before it resolves", async () => {
     const ctx = await setup();
     const { session } = await paired(ctx);
