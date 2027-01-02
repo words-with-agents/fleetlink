@@ -10,8 +10,8 @@ import {
   memoryPairingStore,
   redeemPairing,
 } from "../src/pairing/index.ts";
-import { loopbackRoute } from "../src/routes/index.ts";
-import { createEventLog, createMachineEndpoint } from "../src/stream/index.ts";
+import { loopbackRoute, tunnelRoute } from "../src/routes/index.ts";
+import { connect, createEventLog, createMachineEndpoint } from "../src/stream/index.ts";
 
 it("pairs, gets a ticket, opens a socket, and loses it when its grant is revoked", async () => {
   const authority = await createPairingAuthority({
@@ -93,3 +93,71 @@ it("pairs, gets a ticket, opens a socket, and loses it when its grant is revoked
     await endpoint.close();
   }
 });
+
+it.each(["private", "public"] as const)(
+  "refuses a %s socket whose session is revoked while it is being admitted",
+  async (exposure) => {
+    const memory = memoryPairingStore();
+    let revokeNext = false;
+    const authority = await createPairingAuthority({
+      machineKey: await createKeyPair({ extractable: true }),
+      store: {
+        ...memory,
+        // The admission reads a live session, and the revoke lands before it opens the socket.
+        async getSession(id) {
+          const record = await memory.getSession(id);
+          if (revokeNext) {
+            revokeNext = false;
+            await authority.revoke(id);
+          }
+          return record;
+        },
+      },
+    });
+    const endpoint = createMachineEndpoint({
+      pairing: authority,
+      log: createEventLog(),
+      snapshot: () => undefined,
+      handlers: {},
+      scopesFor: () => [],
+    });
+    const local = await endpoint.listen();
+    const listener = exposure === "private" ? local : await endpoint.listen({ exposure });
+    const route = exposure === "private" ? loopbackRoute() : tunnelRoute("quick-tunnel");
+    const url = new URL(listener.url);
+    const target = {
+      route: route.id,
+      httpUrl: url.origin,
+      wsUrl: `ws://${url.host}/fleetlink/ws`,
+      needsEnvelope: exposure === "public",
+    };
+    endpoint.setEndpoints([target]);
+    const grant = await authority.createGrant({ scopes: ["read"] });
+    const key = await createKeyPair();
+    const credential = await redeemPairing({
+      target: {
+        v: 1,
+        endpoints: [target],
+        machineThumbprint: authority.machineThumbprint,
+        secret: grant.secret,
+      },
+      key,
+      routes: [route],
+    });
+    revokeNext = true;
+    const connection = connect({ credential, key, routes: [route] });
+    try {
+      const settled = await new Promise<string | undefined>((resolve) => {
+        setTimeout(() => resolve("never settled"), 2000);
+        connection.onState(({ state, error }) => {
+          if (state === "blocked") resolve(error?.code);
+          if (state === "open") setTimeout(() => resolve(connection.state), 200);
+        });
+      });
+      expect(settled).toBe("session_revoked");
+    } finally {
+      connection.close();
+      await endpoint.close();
+    }
+  },
+);

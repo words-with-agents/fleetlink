@@ -56,6 +56,7 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
   const connections = new Set<Connection>();
   const listeners = new Set<MachineListener>();
   const nonces = new Map<string, number>();
+  const revokedSessions = new Set<string>();
   let endpoints: readonly RouteEndpoint[] = [...(options.endpoints ?? [])];
   const nonceWindowMs = (DEFAULTS.proofMaxAgeSeconds + DEFAULTS.proofClockSkewSeconds) * 1000;
   // Public sockets between the upgrade and admission: anyone on the internet can open one, so their
@@ -105,6 +106,7 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
 
   const deps: ConnectionDeps = {
     pairing: options.pairing,
+    revoked: (sessionId) => revokedSessions.has(sessionId),
     log: options.log,
     snapshot: options.snapshot,
     handlers: options.handlers,
@@ -139,6 +141,7 @@ export function createMachineEndpoint(options: MachineEndpointOptions): MachineE
 
   const stopRevocations = options.pairing.onRevoke((event) => {
     if (event.kind !== "session") return;
+    revokedSessions.add(event.id);
     deps.traces.forget?.(event.id);
     for (const connection of connections)
       if (connection.sessionId === event.id)
